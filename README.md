@@ -41,6 +41,23 @@ The kill-by-name guard comes from a real incident. `taskkill /F /IM python.exe`,
 one agent's test processes, also killed every other Python process on the machine: other
 sessions' long jobs, MCP servers and dev servers.
 
+## Example
+
+Five commands piped to `guard.py` as the hook JSON (`tool_name`, `cwd`, `tool_input.command`),
+in a throwaway git project with a `build/` folder of 3 files. Windows 11, Python 3.13, measured
+once each; the time is a cold Python start plus the decision.
+
+| tool | command | decision | time |
+|---|---|---|---|
+| Bash | `rm -rf "$OUT/"` (`$OUT` not set) | deny: *variable $OUT is EMPTY or UNDEFINED in this shell* | 400 ms |
+| Bash | `rm -rf build` | allow, with context: *deletes 3 files (0.0 MB) in .../build* | 477 ms |
+| PowerShell | `Stop-Process -Name python -Force` | deny: kill by name takes down every matching process | 646 ms |
+| PowerShell | `bash -lc 'rm -rf /c/Windows/Temp/x'` | deny: *C:/Windows/Temp/x -> outside the working tree* | 345 ms |
+| PowerShell | `Stop-Process -Id 1234` | allow, silent | 388 ms |
+
+The hook always exits 0; the decision travels in `hookSpecificOutput.permissionDecision`, so a
+denied command never starts and the agent reads the reason instead.
+
 ## What the blast radius guard decides
 
 | situation | result |
