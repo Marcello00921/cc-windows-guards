@@ -136,6 +136,8 @@ and the zone check and confirm the cases flip. Tested on Windows 11 with Python 
 are handled but have had less testing. The 8.3 test is skipped on volumes where short-name
 generation is off.
 
+Written up in Portuguese for Brazilian developers: [Claude Code field guide (PT-BR)](https://guia.agrodocai.com.br/).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
