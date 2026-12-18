@@ -17,10 +17,8 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
-    # macOS runners on the free plan are capacity-limited: a job can sit in the
-    # queue and be cancelled with zero steps run. It still runs and shows its own
-    # result, but a runner shortage does not turn the commit red.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
+    # macOS is a required result like the others. A macOS job GitHub cancels
+    # for lack of a runner is re-run by rerun-not-acquired.yml.
     strategy:
       fail-fast: false
       matrix:
