@@ -79,9 +79,16 @@ command through. If the error comes after that, it denies.
 
 ## Install
 
-Python 3.8+ and the standard library only. Copy `guard.py`, `blast_radius.py` and
-`kill_by_name.py` to, for example, `.claude/hooks/`, and register **one** hook (one Python start
-for both guards):
+Python 3.8+ and the standard library only. From your project's root, no clone needed:
+
+```sh
+for f in guard.py blast_radius.py kill_by_name.py; do
+  curl -fsSL --create-dirs -o ".claude/hooks/$f" "https://raw.githubusercontent.com/Marcello00921/cc-windows-guards/main/$f"
+done
+```
+
+On Windows this runs in Git Bash, the shell Claude Code uses there. Then register **one** hook
+(one Python start for both guards):
 
 ```json
 {
