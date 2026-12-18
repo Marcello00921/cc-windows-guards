@@ -139,6 +139,8 @@ and the zone check and confirm the cases flip. CI runs the suite on Windows and 
 temp folder is `TEMP`/`TMP`/`TMPDIR` when one is set, and `/tmp` only when none is. The 8.3 test is skipped on volumes where short-name generation is off.
 
 Written up in Portuguese for Brazilian developers: [Claude Code field guide (PT-BR)](https://guia.agrodocai.com.br/).
+Related, in Portuguese: [sandbox or deny rule, what each one blocks](https://guia.agrodocai.com.br/claude-code-sandbox-windows-wsl-regra-deny/)
+and [keeping Claude Code from reading `.env` with a deny rule](https://guia.agrodocai.com.br/claude-code-bloquear-leitura-do-env-permissions-deny/).
 
 ## License
 
