@@ -1,5 +1,7 @@
 # cc-windows-guards
 
+[![tests](https://github.com/Marcello00921/cc-windows-guards/actions/workflows/tests.yml/badge.svg)](https://github.com/Marcello00921/cc-windows-guards/actions/workflows/tests.yml)
+
 Two Claude Code `PreToolUse` guards for Bash and PowerShell, built for Windows first:
 
 - **blast radius**: resolves the real target of `rm -rf`, `Remove-Item -Recurse`, `rd /s`, `del /s`,
@@ -132,9 +134,9 @@ python -m unittest -v
 The tests use a fake home, project and temp tree, so nothing real is touched. They cover the
 deny and allow tables, the settings, about 30 everyday commands that must stay silent, the real
 hook path (JSON on stdin, rc 0), and two negative controls that remove the empty-variable check
-and the zone check and confirm the cases flip. Tested on Windows 11 with Python 3.13. POSIX paths
-are handled but have had less testing. The 8.3 test is skipped on volumes where short-name
-generation is off.
+and the zone check and confirm the cases flip. CI runs the suite on Windows and Ubuntu (Python
+3.10 and 3.13) on every push; macOS runs too but does not block. On Linux and macOS the allowed
+temp folder is `TEMP`/`TMP`/`TMPDIR` when one is set, and `/tmp` only when none is. The 8.3 test is skipped on volumes where short-name generation is off.
 
 Written up in Portuguese for Brazilian developers: [Claude Code field guide (PT-BR)](https://guia.agrodocai.com.br/).
 

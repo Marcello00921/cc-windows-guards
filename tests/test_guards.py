@@ -96,6 +96,16 @@ class BlastRadiusTest(unittest.TestCase):
         self.assertDenied("zone", "Remove-Item -Recurse -Force \\", "PowerShell")
         self.assertDenied("zone", "Get-ChildItem %s -Recurse | Remove-Item -Force" % n(sb.home), "PowerShell")
 
+    @unittest.skipIf(WIN, "POSIX /tmp")
+    def test_posix_temp_is_the_configured_one(self):
+        # On POSIX the allowed temp folder is TEMP/TMP/TMPDIR when set (here: the sandbox).
+        # A bare /tmp is not silently added on top of it, so nothing under /tmp can
+        # outrank the project, home and BLAST_RADIUS_ONLY rules.
+        t = n(self.sb.tmp)
+        self.assertAllowed("rm -rf %s/missing_build_x" % t)
+        self.assertDenied("zone", "rm -rf %s" % t)
+        self.assertDenied("zone", "rm -rf /tmp")
+
     @unittest.skipUnless(WIN, "Windows paths")
     def test_windows_spellings(self):
         sb = self.sb
@@ -139,11 +149,13 @@ class BlastRadiusTest(unittest.TestCase):
     # ── allowed ──
     def test_allowed_zone(self):
         sb, t = self.sb, n(self.sb.tmp)
+        # Git Bash on Windows maps /tmp to %TEMP%; on POSIX the temp folder is TEMP/TMP/TMPDIR itself.
+        tmp_x = "/tmp/missing_x" if WIN else t + "/missing_x"
         for cmd in ("rm -rf missing_build_dir", 'D=src; rm -rf "$D"', 'rm -rf "${EMPTY_X:-src}"',
-                    "rm -rf /tmp/missing_x", "rm -rf .claude/worktrees/x/node_modules",
+                    "rm -rf " + tmp_x, "rm -rf .claude/worktrees/x/node_modules",
                     "find %s -name '*.tmp' -path '*small*' -delete" % t,
                     "python -c \"import shutil; shutil.rmtree('src', ignore_errors=True)\"",
-                    'D=src && rm -f "$D"/~\\$*.doc', "for d in /tmp/missing_*; do rm -rf \"$d\"; done",
+                    'D=src && rm -f "$D"/~\\$*.doc', "for d in %s_*; do rm -rf \"$d\"; done" % tmp_x,
                     "T=$(mktemp -d); rm -rf $T/sub", "python - <<'PY'\nimport shutil\nshutil.rmtree(base)\nPY",
                     "rm -f src/*.pyc", "rm -rf src/__pycache__"):
             self.assertAllowed(cmd)
