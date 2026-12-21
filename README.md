@@ -10,6 +10,9 @@ Two Claude Code `PreToolUse` guards for Bash and PowerShell, built for Windows f
 - **kill by name**: denies `taskkill /IM`, `Stop-Process -Name`, `pkill`, `killall` and friends.
   Kill the PID of what you started, not every process with the same name.
 
+Guide: [How to stop Claude Code from running rm -rf outside your project](https://marcello00921.github.io/stop-claude-code-rm-rf/)
+(deny rules, a `PreToolUse` hook like these, the Bash sandbox, and undo).
+
 ## Commands from the PowerShell tool
 
 Agents on Windows often reach bash, WSL or .NET from the PowerShell tool. The guards follow them:
