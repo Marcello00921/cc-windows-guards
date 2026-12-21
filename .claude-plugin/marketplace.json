@@ -1,0 +1,14 @@
+{
+  "name": "cc-windows-guards",
+  "description": "PreToolUse guards for Bash and PowerShell: block rm -rf / Remove-Item outside the project (blast radius) and kill-by-name. Windows first.",
+  "owner": {
+    "name": "Marcello00921"
+  },
+  "plugins": [
+    {
+      "name": "cc-windows-guards",
+      "source": "./",
+      "description": "PreToolUse guards for Bash and PowerShell: block rm -rf / Remove-Item outside the project (blast radius) and kill-by-name. Windows first."
+    }
+  ]
+}

@@ -82,6 +82,17 @@ command through. If the error comes after that, it denies.
 
 ## Install
 
+As a plugin, for every project (needs `python` on your PATH). Inside Claude Code:
+
+```
+/plugin marketplace add Marcello00921/cc-windows-guards
+/plugin install cc-windows-guards@cc-windows-guards
+```
+
+Restart Claude Code. Or copy the files into one project, as below.
+
+### Copy into one project
+
 Python 3.8+ and the standard library only. From your project's root, no clone needed:
 
 ```sh

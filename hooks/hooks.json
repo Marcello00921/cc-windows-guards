@@ -1,0 +1,17 @@
+{
+  "description": "cc-windows-guards: judge destructive shell commands before they run",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PLUGIN_ROOT}/guard.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
