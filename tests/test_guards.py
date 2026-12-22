@@ -177,6 +177,25 @@ class BlastRadiusTest(unittest.TestCase):
         r = br.evaluate("rm -rf " + n(short), "Bash", n(self.sb.proj), env)
         self.assertTrue(r and r["deny"] and "HOME" in r["text"], r)
 
+    @unittest.skipUnless(WIN, "Windows short names")
+    def test_short_name_does_not_follow_a_link(self):
+        import _winapi
+        import ctypes
+        long_dir = self.sb.base / "another folder with a long name"
+        long_dir.mkdir(exist_ok=True)
+        buf = ctypes.create_unicode_buffer(1024)
+        ctypes.windll.kernel32.GetShortPathNameW(str(long_dir), buf, 1024)
+        if "~" not in buf.value:
+            self.skipTest("8.3 name generation is off on this volume")
+        link = long_dir / "link"
+        _winapi.CreateJunction(str(self.sb.other), str(link))
+        try:
+            real = os.path.realpath(long_dir).replace("\\", "/").lower()
+            self.assertEqual(br._long(n(buf.value) + "/link").lower(), real + "/link")
+            self.assertEqual(br._long(n(buf.value) + "/not/there").lower(), real + "/not/there")
+        finally:
+            os.rmdir(link)
+
     def test_unresolvable_target(self):
         self.assertDenied("unresolved", "S=$(ls -td x* | head -1); rm -rf $S/sub")
         self.assertDenied("unresolved", "ls | xargs rm -rf")

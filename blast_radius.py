@@ -44,6 +44,7 @@ Settings (environment of the hook process):
     python blast_radius.py --scan-transcripts [--days=7]  (same, straight from ~/.claude/projects/*.jsonl)
 """
 import base64
+import ctypes
 import fnmatch
 import glob
 import json
@@ -121,13 +122,23 @@ def _norm(p: str) -> str:
 
 
 def _long(a: str) -> str:
-    """Windows 8.3 short names (C:/Users/JOHNSM~1) -> the long name, so they hit the same rules."""
+    """Windows 8.3 short names (C:/Users/JOHNSM~1) -> the long name, so they hit the same rules.
+    GetLongPathNameW and not realpath: realpath also follows links, and `rm -rf link` would be judged by its target."""
     if not WINDOWS or "~" not in a:
         return a
     try:
-        r = _norm(os.path.realpath(a))
-        return r if r.lower() != a.lower() else a
-    except (OSError, ValueError):
+        get = ctypes.windll.kernel32.GetLongPathNameW
+        buf = ctypes.create_unicode_buffer(32768)
+        head, tail = a, ""
+        while "~" in head:                       # what does not exist yet hangs on its longest existing parent
+            if get(head, buf, len(buf)):
+                return _norm(buf.value + tail)
+            up = os.path.dirname(head)
+            if up == head:
+                break
+            head, tail = up, "/" + os.path.basename(head) + tail
+        return a
+    except (OSError, ValueError, AttributeError):
         return a
 
 
