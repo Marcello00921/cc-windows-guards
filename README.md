@@ -8,7 +8,10 @@ Two Claude Code `PreToolUse` guards for Bash and PowerShell, built for Windows f
   `find -delete`, `git clean -f` and `shutil.rmtree` *before* the command runs, and denies it when
   the target is empty, unresolvable, outside the working tree, or too big;
 - **kill by name**: denies `taskkill /IM`, `Stop-Process -Name`, `pkill`, `killall` and friends.
-  Kill the PID of what you started, not every process with the same name.
+  Kill the PID of what you started, not every process with the same name. It also denies PIDs that were
+  looked up by name (`ps aux | grep node | ... | xargs kill`, `taskkill /FI "IMAGENAME eq node.exe"`), and lets
+  through commands that only mention a kill (`grep -rn pkill`, a commit message). Guide:
+  [Claude Code killed all node processes?](https://marcello00921.github.io/claude-code-killed-all-node-processes/)
 
 Guide: [How to stop Claude Code from running rm -rf outside your project](https://marcello00921.github.io/stop-claude-code-rm-rf/)
 (deny rules, a `PreToolUse` hook like these, the Bash sandbox, and undo).

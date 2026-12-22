@@ -1,6 +1,6 @@
 {
   "name": "cc-windows-guards",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "PreToolUse guards for Bash and PowerShell: block rm -rf / Remove-Item outside the project (blast radius) and kill-by-name. Windows first. Tested on Claude Code 2.1.354; needs python (3.8+) on PATH.",
   "author": {
     "name": "Marcello00921"

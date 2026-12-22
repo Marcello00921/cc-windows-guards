@@ -349,6 +349,32 @@ class KillByNameTest(unittest.TestCase):
         self.assertFalse(kbn.match(self.ev("kill -n 9 4312")))
         self.assertTrue(kbn.match({"tool_name": "PowerShell", "tool_input": {"command": "kill -n node"}}))
 
+    def test_pids_looked_up_by_name_are_denied(self):
+        for c in ["ps aux | grep -E \"npm|node\" | awk '{print $2}' | xargs -r kill -9",
+                  "kill -9 $(ps aux | grep node | grep -v grep | awk '{print $2}')", "pidof node | xargs kill",
+                  "for p in $(pgrep -f node); do kill -9 $p; done", 'taskkill //F //FI "IMAGENAME eq node.exe"',
+                  "tasklist | grep node.exe | awk '{print $2}' | xargs -I{} taskkill //F //PID {}"]:
+            self.assertTrue(kbn.match(self.ev(c)), c)
+        for c in ["Stop-Process -Id (Get-Process node).Id -Force", "Stop-Process -InputObject (Get-Process node)",
+                  "foreach ($p in Get-Process node) { Stop-Process -Id $p.Id }",
+                  "Get-Process node | ForEach-Object { Stop-Process -Id $_.Id }"]:
+            self.assertTrue(kbn.match({"tool_name": "PowerShell", "tool_input": {"command": c}}), c)
+
+    def test_mentioning_a_kill_is_not_running_it(self):
+        for c in ['grep -rn "pkill" scripts/', 'rg "taskkill /IM node.exe" docs', 'echo "never run pkill node"',
+                  'git commit -m "guard: deny pkill and killall"', 'gh issue create --body "it ran killall node"',
+                  'findstr /s /c:"taskkill /IM" *.ps1', "kill $(pgrep -P $$)", "lsof -ti :3000 | xargs kill -9",
+                  "git commit -m \"$(cat <<'EOF'\nfix: stop the agent from running pkill node\nEOF\n)\""]:
+            self.assertFalse(kbn.match(self.ev(c)), "%s -> %s" % (c, kbn.match(self.ev(c))))
+        for c in ['echo "pkill node" | bash', 'echo "$(pkill node)"', 'bash -lc "killall node"',
+                  'ssh box "pkill -f next"', "grep -q x log && pkill node", "echo done; killall node"]:
+            self.assertTrue(kbn.match(self.ev(c)), c)
+
+    def test_quotes_in_comments_and_escapes_do_not_hide_a_kill(self):
+        for t, c in [("Bash", "echo a # don't\npkill node\necho 'x'"), ("Bash", "echo it\\'s; killall node; echo \\'"),
+                     ("PowerShell", 'Write-Host "x\\"; Stop-Process -Name node; "done"')]:
+            self.assertTrue(kbn.match({"tool_name": t, "tool_input": {"command": c}}), c)
+
     def test_negative_control_pipeline_rule(self):
         # without the Get-Process ... | Stop-Process rule, the filtered pipeline must slip through
         e = {"tool_name": "PowerShell", "tool_input": {"command": "Get-Process -Name node | Stop-Process -Force"}}
