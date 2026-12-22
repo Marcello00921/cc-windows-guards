@@ -70,6 +70,10 @@ RX_NET_DELETE = re.compile(r"\[\s*(?:System\.)?IO\.Directory\s*\]::Delete\s*\(\s
 # `bash -c`, but also the bundled short options agents type from PowerShell: `-lc`, `-ec`, `-xc`
 RX_SHELL_C = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 SHELLS = ("bash", "sh", "zsh", "dash", "ksh")
+# commands that run the rest of the line; the value is the options that take an argument
+WRAPPERS = {"sudo": ("-u", "-g", "-h", "-p", "-C", "-r", "-t", "-U", "--user", "--group"), "doas": ("-u",),
+            "command": (), "builtin": (), "exec": ("-a",), "nohup": (), "setsid": (), "stdbuf": (),
+            "nice": ("-n", "--adjustment"), "ionice": ("-c", "-n", "-p", "--class", "--classdata")}
 PUNCT = ";&|()\n"
 KEYWORDS = {"{", "}", "!", "then", "do", "else", "elif", "if", "while", "until", "done", "fi", "time", "[[", "]]"}
 RX_REDIR = re.compile(r"^(?:\d+|&|\*)?(?:>>?|<<?<?|>\|)(.*)$")
@@ -489,6 +493,50 @@ def _expand_all(ws, ctx):
     return out
 
 
+def _union(a, b):
+    """An assignment that may or may not have run: the variable can hold either value, so both are judged."""
+    if a is UNRESOLVED or b is UNRESOLVED:
+        return UNRESOLVED
+    vals = []
+    for v in (a, b):
+        vals.extend(v if isinstance(v, list) else [v or ""])
+    vals = list(dict.fromkeys(vals))
+    return vals if len(vals) > 1 else vals[0]
+
+
+# ───────────────────────────── links and junctions ─────────────────────────────
+def _is_link(p):
+    try:
+        os.readlink(p)          # symlinks, and NTFS junctions on Windows
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _through_link(raw, a, ctx):
+    """Real target of a delete that goes THROUGH a link: a link in a parent folder, `link/*`, or (bash) `link/`.
+    `rm -rf link` alone removes only the link. Links above the project or the temp folder (macOS /tmp) do not
+    count."""
+    glob_at = re.search(r"[*?\[]", a)
+    if glob_at:
+        stem = a[:glob_at.start()]
+        s = _norm(stem if stem.endswith("/") else os.path.dirname(stem))
+    else:
+        s = a
+    follow = bool(glob_at) or (ctx.dialect == "bash" and raw.replace("\\", "/").endswith("/"))
+    roots = [r.lower() for r in _temps(ctx.env) + ([ctx.project] if ctx.project else [])]
+    parts = s.split("/")
+    for k in range(2, len(parts) + (1 if follow else 0)):
+        p = "/".join(parts[:k])
+        pl = p.lower()
+        if not _is_link(p) or any(r == pl or r.startswith(pl + "/") for r in roots):
+            continue
+        if follow:
+            return p, _long(_norm(os.path.realpath(s)))
+        return p, _long(_norm(os.path.realpath(os.path.dirname(s)))) + "/" + os.path.basename(s)
+    return None
+
+
 # ───────────────────────────── commands ─────────────────────────────
 def _assign(name, value, ctx, ps=False):
     try:
@@ -514,6 +562,12 @@ def _target(path, ctx, excerpt, filt=None, recursive=True):
                 raise Deny("zone", "%s -> %s" % (x, why))
         return
     ctx.recursive = True
+    via = _through_link(path, a, ctx)
+    if via:
+        link, real = via
+        ok, why = _zone(real + "/x" if any(c in a for c in "*?[") else real, ctx)
+        if not ok:
+            raise Deny("zone", "%s goes through the link %s to %s -> %s" % (a, link, real, why))
     if any(c in a for c in "*?[") and filt is None:
         base = re.split(r"[*?\[]", a, maxsplit=1)[0]
         base = _norm(base if base.endswith("/") else os.path.dirname(base))
@@ -761,13 +815,36 @@ def _analyze_text(text, ctx: Ctx, depth=0):
             _target(lit.group(1) if lit.group(1) is not None else lit.group(2), ctx, m.group(0)[:120])
     toks = _tokens(_strip_heredoc(text) if ctx.dialect == "bash" else text, ctx.dialect)
     previous, prev_sep = None, ""
-    for seg, sep in _segments(toks):
+    scopes, pending = [], {}
+    segs = _segments(toks)
+    for k, (seg, sep) in enumerate(segs):
+        before = dict(ctx.vars)
         _segment(seg, ctx, text, previous if prev_sep == "|" else None, depth)
+        if ctx.dialect == "bash":
+            changed = [v for v in ctx.vars if v not in before or ctx.vars[v] != before[v]]
+            assigns = bool(seg) and all(RX_ASSIGN.match(t) or t in ("export", "local", "declare") for t in seg)
+            if assigns and (sep in ("|", "|&", "&") or prev_sep == "|"):
+                ctx.vars = before                       # a pipeline part or a background job is a subshell
+            elif assigns and ("&&" in prev_sep or "||" in prev_sep) and not (
+                    "||" not in prev_sep and (previous or [""])[0] == "cd" and ctx.cwd and os.path.isdir(ctx.cwd)):
+                for v in changed:                       # `false && X=...` may never run
+                    pending.setdefault(v, before[v] if v in before else _env(v, ctx.env))
+            nxt = segs[k + 1][0][:1] if k + 1 < len(segs) else []
+            if pending and (";" in sep or "\n" in sep) and nxt not in (["then"], ["do"]):
+                for v, old in pending.items():
+                    ctx.vars[v] = _union(old, ctx.vars.get(v))
+                pending = {}
+            for c in sep:                               # ( ... ) keeps its variables and `cd` to itself
+                if c == "(":
+                    scopes.append((dict(ctx.vars), ctx.cwd))
+                elif c == ")" and scopes:
+                    ctx.vars, ctx.cwd = scopes.pop()
         previous, prev_sep = seg, sep
 
 
 def _segment(seg, ctx, raw_text, previous, depth):
     i, xargs = 0, False
+    outer, prefixed = dict(ctx.vars), []
     while i < len(seg):
         t, tl = seg[i], seg[i].lower()
         if tl in KEYWORDS:
@@ -775,22 +852,24 @@ def _segment(seg, ctx, raw_text, previous, depth):
         elif ctx.dialect == "bash" and RX_ASSIGN.match(t):
             m = RX_ASSIGN.match(t)
             _assign(m.group(1), m.group(2), ctx)
+            prefixed.append(m.group(1))
             i += 1
-        elif tl in ("sudo", "command", "builtin", "exec", "nohup", "nice", "stdbuf"):
+        elif tl in WRAPPERS:
             i += 1
             while i < len(seg) and seg[i].startswith("-"):
-                i += 1
+                i += 2 if seg[i] in WRAPPERS[tl] else 1
         elif tl == "env":
             i += 1
             while i < len(seg) and (seg[i].startswith("-") or RX_ASSIGN.match(seg[i])):
                 m = RX_ASSIGN.match(seg[i])
                 if m:
                     _assign(m.group(1), m.group(2), ctx)
+                    prefixed.append(m.group(1))
                 i += 1
         elif tl == "timeout":
             i += 1
             while i < len(seg) and seg[i].startswith("-"):
-                i += 1
+                i += 2 if seg[i] in ("-k", "-s", "--kill-after", "--signal") else 1
             i += 1
         elif tl == "xargs":
             xargs = True
@@ -802,6 +881,10 @@ def _segment(seg, ctx, raw_text, previous, depth):
     seg = seg[i:]
     if not seg:
         return
+    child = {}
+    if prefixed:        # `X=1 cmd "$X"`: the shell expands "$X" with the OLD value; only the child sees the new one
+        child = {v: ctx.vars[v] for v in prefixed if v in ctx.vars}
+        ctx.vars = outer
     cw = os.path.basename(seg[0].replace("\\", "/")).lower()
     if cw.endswith(".exe"):
         cw = cw[:-4]
@@ -870,8 +953,12 @@ def _segment(seg, ctx, raw_text, previous, depth):
     if cw in SHELLS:
         k = next((j for j, a in enumerate(args) if RX_SHELL_C.match(a)), None)
         if k is not None and k + 1 < len(args):
-            _sub(args[k + 1], "bash", ctx, depth)
+            _sub(args[k + 1], "bash", ctx, depth, child)
         return
+    if cw == "ssh":
+        return _cmd_ssh(args, ctx, raw_text, depth)
+    if d == "ps" and cw in ("start-process", "saps", "start"):
+        return _cmd_start_process(args, ctx, raw_text, depth)
     if cw == "wsl":                                  # `wsl rm -rf ...`, `wsl -d X -- rm ...`, `wsl -e bash -c ...`
         j = 0
         while j < len(args) and args[j].startswith("-"):
@@ -922,20 +1009,85 @@ def _segment(seg, ctx, raw_text, previous, depth):
         return _cmd_python(seg, ctx, excerpt, raw_text)
 
 
-def _sub(text, dialect, ctx, depth):
+def _cmd_ssh(args, ctx, raw_text, depth):
+    """A recursive delete on another machine cannot be measured from here."""
+    k = 0
+    while k < len(args) and args[k].startswith("-"):
+        k += 2 if len(args[k]) == 2 and args[k][1] in "bcDEeFIiJLlmOoPpQRSWw" else 1
+    remote = " ".join(args[k + 1:]).replace(PH, "$")
+    if not remote or not PREFILTER.search(remote):
+        return
+    if re.match(r"\s*(?:rd|rmdir|del|erase)\b[^&|;]*\s/[sq]\b", remote, re.I):
+        dialect = "cmd"
+    else:
+        dialect = "ps" if "remove-item" in remote.lower() else "bash"
+    probe = Ctx(None, dict(ctx.env), dialect)
+    probe.project = None
+    try:
+        _analyze_text(remote, probe, depth + 1)
+        hit = probe.destructive and probe.recursive
+    except Deny:
+        hit = True
+    if hit and not CONFIRM.search(raw_text):
+        ctx.destructive = ctx.recursive = True
+        raise Deny("remote", "recursive delete on another machine (%s): the target cannot be measured" % args[k][:60])
+
+
+START_VALUE = ("-workingdirectory", "-verb", "-windowstyle", "-redirectstandardoutput", "-redirectstandarderror",
+               "-redirectstandardinput", "-credential", "-environment")
+START_SWITCH = ("-wait", "-nonewwindow", "-passthru", "-usenewenvironment", "-loaduserprofile")
+
+
+def _cmd_start_process(args, ctx, raw_text, depth):
+    """`Start-Process bash -ArgumentList '-c','rm -rf x'`: judge the command that is started."""
+    exe, argv, cwd, k, listing = None, [], None, 0, False
+    while k < len(args):
+        a, al = args[k], args[k].lower()
+        value = args[k + 1] if k + 1 < len(args) else ""
+        if al == "-filepath":
+            exe, k, listing = value, k + 2, False
+        elif al in ("-argumentlist", "-args"):
+            k, listing = k + 1, True
+        elif al in START_VALUE:
+            cwd = value if al == "-workingdirectory" else cwd
+            k, listing = k + 2, False
+        elif al in START_SWITCH:
+            k, listing = k + 1, False
+        elif exe is None and not listing:
+            exe, k = a, k + 1
+        else:
+            argv.extend(x for x in a.split(",") if x)
+            k, listing = k + 1, True
+    if not exe or depth > 4:
+        return
+    if len(argv) == 1 and argv[0][:1] in "-/" and " " in argv[0]:       # one string holding the whole command line
+        argv = argv[0].split(" ", 1)
+        argv[1] = argv[1].strip("\"'")
+    old = ctx.cwd
+    try:
+        if cwd:
+            ctx.cwd = _abs(_expand(cwd, ctx)[0], ctx)
+        _segment([exe] + argv, ctx, raw_text, None, depth + 1)
+    finally:
+        ctx.cwd = old
+
+
+def _sub(text, dialect, ctx, depth, child=None):
+    """A nested shell: its assignments and `cd` stay inside it."""
     texts = [text]
     if ctx.dialect == "bash" and "$" in text:      # the outer bash expands `$w` before handing it over
         try:
             texts = _expand(text, ctx)
         except Deny:
             texts = [text]
-    old = ctx.dialect
+    old, saved, cwd = ctx.dialect, ctx.vars, ctx.cwd
     try:
         for t in texts:
             ctx.dialect = dialect
+            ctx.vars, ctx.cwd = dict(saved, **(child or {})), cwd
             _analyze_text(t.replace(PH, "$"), ctx, depth + 1)
     finally:
-        ctx.dialect = old
+        ctx.dialect, ctx.vars, ctx.cwd = old, saved, cwd
 
 
 # ───────────────────────────── counting ─────────────────────────────
@@ -1096,6 +1248,9 @@ def _deny_text(kind, reason, cmd):
                        "wiped a Windows drive this way). Every Bash/PowerShell call is a NEW shell: a variable "
                        "from a previous call does NOT exist here. Do it right: use a LITERAL absolute path, or set "
                        "the variable on the same line (`D=/path/to/build; rm -rf \"$D\"`).")
+    if kind == "remote":
+        return base + ("   Do it right: list the remote target first and ask the user; if the delete is intended, "
+                       "put BLAST_OK=1 in front of the ssh command.")
     if kind == "zone":
         return base + ("   Recursive deletion is allowed only inside the project tree, the temp folder, inside "
                        ".claude/worktrees/<x>/ and BLAST_RADIUS_ALLOW. Drive root, home, Desktop, project or "
@@ -1127,7 +1282,12 @@ def _from_transcripts(days):
     conf = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
     limit, seen, cmds = time.time() - days * 86400, set(), []
     for p in glob.glob(os.path.join(conf, "projects", "**", "*.jsonl"), recursive=True):
-        if os.path.getmtime(p) < limit:
+        if WINDOWS:                              # subagent transcripts go past the 260-character path limit
+            p = "\\\\?\\" + os.path.abspath(p)
+        try:
+            if os.path.getmtime(p) < limit:
+                continue
+        except OSError:
             continue
         with open(p, encoding="utf-8", errors="replace") as f:
             for ln in f:

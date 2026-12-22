@@ -30,6 +30,20 @@ Agents on Windows often reach bash, WSL or .NET from the PowerShell tool. The gu
 
 `kill -n` is read as `-Name` only from the PowerShell tool: in bash, `kill -n 9 <pid>` sends a signal.
 
+## Shapes taken from public incident reports
+
+| command | why it used to look safe | result |
+|---|---|---|
+| `(HOME=/tmp/fake; ./test.sh); rm -rf "$HOME"`, `HOME=/tmp/fake ./test.sh; rm -rf "$HOME"` ([#93099](https://github.com/anthropics/claude-code/issues/93099) shape) | the fake `HOME` ends with the subshell or the command; `rm` gets the real one | deny |
+| `false && HOME=/tmp/fake; rm -rf "$HOME"`, `HOME=/tmp/fake \| cat; ...` | the assignment may never reach the next command | deny |
+| `setsid rm -rf`, `timeout -k 5 60 bash -c 'rm -rf ...'`, `Start-Process bash -ArgumentList '-c','rm -rf ...'` ([#82165](https://github.com/anthropics/claude-code/issues/82165) shape) | detached or wrapped | judged as the inner command |
+| `ssh host 'rm -rf ...'`, `ssh host "rd /s /q ..."` ([#115947](https://github.com/anthropics/claude-code/issues/115947) shape) | the target is on another machine and cannot be measured | deny (`BLAST_OK=1` allows it) |
+| `rm -rf link/`, `rm -rf link/*`, `rm -rf link/sub` where `link` is a junction or symlink that leaves the project ([#118294](https://github.com/anthropics/claude-code/issues/118294) is about this kind of loss) | the path looks like it is inside the project | deny |
+
+Measured on Windows 11: Git Bash `rm -rf link/` and `rm -rf link/*` empty the junction's target, while `rm -rf link`,
+`rm -rf` of the parent folder, `cmd /c rd /s /q` and Windows PowerShell `Remove-Item -Recurse` leave it alone, so those
+stay allowed.
+
 ## Why
 
 Related issue: [anthropics/claude-code#97660](https://github.com/anthropics/claude-code/issues/97660).

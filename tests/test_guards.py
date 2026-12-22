@@ -80,6 +80,51 @@ class BlastRadiusTest(unittest.TestCase):
         self.assertDenied("empty", 'rm -f "$EMPTY_X"/*')                          # not recursive: still denied
         self.assertDenied("empty", "python -c \"import shutil,sys; shutil.rmtree(sys.argv[1])\" \"$EMPTY_X\"")
 
+    # ── shapes from public incident reports (anthropics/claude-code#93099, #82165, #115947, #118294) ──
+    def test_fake_home_that_does_not_stick(self):
+        sb = self.sb
+        t = n(sb.tmp / "small")
+        for cmd in ('(HOME=%s; echo ok); rm -rf "$HOME"', 'HOME=%s ./setup.sh; rm -rf "$HOME"',
+                    'false && HOME=%s; rm -rf "$HOME"', 'test -d /nope || HOME=%s; rm -rf "$HOME"',
+                    'HOME=%s | cat; rm -rf "$HOME"', "bash -c 'HOME=%s'; rm -rf \"$HOME\""):
+            self.assertDenied("zone", cmd % t)
+        self.assertAllowed('HOME=%s; rm -rf "$HOME"' % t)
+        self.assertAllowed('export HOME=%s && rm -rf "$HOME"' % t)
+        self.assertAllowed('cd %s && S=%s; rm -rf "$S"' % (n(sb.tmp), t))
+
+    def test_detached_and_wrapped_deletes(self):
+        o = n(self.sb.other)
+        for cmd in ("setsid rm -rf %s &", 'setsid nohup bash -c "rm -rf %s" &', "timeout -k 5 60 bash -c 'rm -rf %s'",
+                    "sudo -u bob rm -rf %s", "nice -n 10 rm -rf %s"):
+            self.assertDenied("zone", cmd % o)
+        self.assertDenied("zone", "Start-Process bash -ArgumentList '-c','rm -rf %s'" % o, "PowerShell")
+        self.assertDenied("zone", "Start-Process cmd -ArgumentList '/c rd /s /q %s'" % o.replace("/", "\\"),
+                          "PowerShell")
+        self.assertAllowed("nohup rm -rf %s &" % n(self.sb.tmp / "small"))
+
+    def test_recursive_delete_over_ssh(self):
+        self.assertDenied("remote", 'ssh user@pc "rd /s /q D:/data/old"')
+        self.assertDenied("remote", "ssh -p 22 user@pc 'rm -rf ~/data'", "PowerShell")
+        self.assertAllowed('ssh user@pc "ls -la && df -h"')
+        self.assertAllowed("BLAST_OK=1 ssh user@pc 'rm -rf build'")
+
+    def test_link_that_leaves_the_project(self):
+        sb = self.sb
+        link = sb.proj / "src" / "link"
+        if WIN:
+            import _winapi
+            _winapi.CreateJunction(str(sb.other), str(link))
+        else:
+            os.symlink(str(sb.other), str(link))
+        try:
+            self.assertDenied("zone", "rm -rf src/link/")
+            self.assertDenied("zone", "rm -rf src/link/*")
+            self.assertDenied("zone", "rm -rf src/link/sub")
+            self.assertAllowed("rm -rf src/link")          # removes only the link
+            self.assertAllowed("rm -rf src")               # rm does not follow links it finds inside
+        finally:
+            os.rmdir(link) if WIN else os.unlink(link)
+
     # ── forbidden zones ──
     def test_roots_home_desktop_project_git(self):
         sb = self.sb
