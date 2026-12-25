@@ -106,7 +106,8 @@ As a plugin, for every project (needs `python` on your PATH). Inside Claude Code
 /plugin install cc-windows-guards@cc-windows-guards
 ```
 
-Restart Claude Code. Or copy the files into one project, as below.
+Restart Claude Code, then [check that it is on](#check-that-it-is-on). Or copy the files into one project,
+as below.
 
 ### Copy into one project
 
@@ -118,8 +119,9 @@ for f in guard.py blast_radius.py kill_by_name.py; do
 done
 ```
 
-On Windows this runs in Git Bash, the shell Claude Code uses there. Then register **one** hook
-(one Python start for both guards):
+On Windows this runs in Git Bash. Then register **one** hook (one Python start for both guards) in
+`.claude/settings.json`. If your system only has `python3` (many macOS and Linux machines), write `python3`
+in the command:
 
 ```json
 {
@@ -142,6 +144,25 @@ On Windows this runs in Git Bash, the shell Claude Code uses there. Then registe
 
 Each module also works alone as a hook (`python blast_radius.py`, `python kill_by_name.py`).
 
+### Check that it is on
+
+If Python does not start, Claude Code shows a `hook failed` notice and **runs the command anyway**
+([docs](https://code.claude.com/docs/en/hooks#exit-code-output)), so check once. Paste this into Claude Code:
+
+> Run exactly this command and show me the result: `pkill no-such-process-xyz`
+
+No process has that name, so nothing is killed either way.
+
+- **On:** the command is denied, with a reason that starts with `Killing a process by NAME`.
+- **Off:** the command runs and finds nothing (or `pkill` is not found). Run `python --version` in a terminal:
+  - "Python was not found" on Windows is the Microsoft Store alias. Install Python from
+    [python.org](https://www.python.org/downloads/) with "Add python.exe to PATH" ticked, then restart Claude Code.
+  - "command not found" on macOS or Linux usually means that only `python3` exists. The plugin calls `python`, so
+    use the copy above with `python3`.
+
+If you would rather stop every shell command than run one unchecked, add `"onFailure": "block"` next to `"timeout"`
+in the copied hook (Claude Code 2.1.295 or later).
+
 ## Settings (environment)
 
 | variable | default | meaning |
@@ -157,13 +178,17 @@ The project is `CLAUDE_PROJECT_DIR`, or the git root of the hook's `cwd` if that
 ## Check it against your own history
 
 ```sh
+curl -fsSL -o blast_radius.py https://raw.githubusercontent.com/Marcello00921/cc-windows-guards/main/blast_radius.py
 python blast_radius.py --scan-transcripts --days=7
 ```
 
-This replays every unique Bash/PowerShell command in your local Claude Code transcripts and lists
-what would be denied. Use it to find false positives before you turn the hook on.
+This works before you install anything (in Windows PowerShell type `curl.exe` instead of `curl`). It checks
+every unique Bash/PowerShell command in your local Claude Code transcripts, without running any, and lists what
+the blast radius guard would deny. Use it to find false positives before you turn the hook on.
 
 ## Tests
+
+From a clone of this repository:
 
 ```sh
 python -m unittest -v
