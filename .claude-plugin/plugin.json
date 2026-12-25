@@ -1,0 +1,19 @@
+{
+  "name": "cc-windows-guards",
+  "version": "0.3.0",
+  "description": "Denies shell commands that would wipe the wrong folder or kill every process with the same name, before they run. For Bash and PowerShell on Windows. Needs Python 3.8+ as `python`.",
+  "author": {
+    "name": "Marcello00921",
+    "url": "https://github.com/Marcello00921"
+  },
+  "repository": "https://github.com/Marcello00921/cc-windows-guards",
+  "license": "MIT",
+  "keywords": [
+    "hooks",
+    "windows",
+    "powershell",
+    "safety",
+    "rm-rf"
+  ],
+  "homepage": "https://marcello00921.github.io/cc-windows-guards/"
+}
