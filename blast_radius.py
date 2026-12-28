@@ -85,6 +85,7 @@ RX_PS_ASSIGN = re.compile(r"^\$([A-Za-z_]\w*)=(.*)$", re.S)
 RX_RMTREE = re.compile(r"rmtree\(\s*(?:(?:pathlib\.)?Path\(\s*)?(r?)(['\"])((?:(?!\2).)*)\2\s*(?:\)\s*)?(?=[,)]|$)")
 PH = "__BLAST_DOLLAR__"      # `\$` and `'$x'` in bash (and `` `$ `` / '$x' in PS) are a LITERAL dollar sign
 UNRESOLVED = object()
+ARRAY, ARRAY_ITEM = "\ue100", "\ue101"      # value of a bash array inside one word
 DISPOSABLE = ("__pycache__", "node_modules", ".pytest_cache", "dist")
 APP_MANIFESTS = ("package.json", "pyproject.toml", "setup.py")
 
@@ -106,6 +107,7 @@ class Ctx:
         self.destructive = False
         self.recursive = False
         self.notes = []
+        self.items = None         # what `$_` is inside ForEach-Object: (targets, filter|None, measurable)
 
 
 def _limit(env, name, default):
@@ -320,15 +322,40 @@ def _strip_heredoc(text):
 RX_SUBST = re.compile(r"\$\(\s*pwd\s*\)|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`")
 
 
-def _protect_dollar(text, dialect):
-    """A dollar sign the shell does NOT expand becomes PH: inside single quotes, and escaped (\\$ in bash,
+def _clean(text, dialect):
+    """The text as the shell reads it: continued lines are joined and comments are gone (an apostrophe in a
+    comment is not a quote).
+    A dollar sign the shell does NOT expand becomes PH: inside single quotes, and escaped (\\$ in bash,
     `$ in PS). Otherwise `rm -f "$D"/~\\$*.doc` reads `$*` as a parameter and is denied for nothing."""
     if dialect == "cmd":
         return text
     esc = "\\" if dialect == "bash" else "`"
-    out, single, double, i = [], False, False, 0
+    out, single, double, braces, i = [], False, False, 0, 0
+    word = False                                 # inside a word: `a#b` is not a comment
     while i < len(text):
         c = text[i]
+        if not single and not double:
+            if dialect == "ps" and text.startswith("<#", i):
+                end = text.find("#>", i + 2)
+                out.append(" ")
+                i = len(text) if end < 0 else end + 2
+                continue
+            if c == "#" and not word and not braces:
+                end = text.find("\n", i)
+                i = len(text) if end < 0 else end
+                continue
+            if text.startswith("${", i):
+                braces += 1
+            elif c == "}" and braces:
+                braces -= 1
+        before, word = word, not (c in " \t\r" or c in PUNCT or (dialect == "ps" and c in "{}"))
+        if c == esc and not single:
+            eol = re.compile(r"\r?\n" if dialect == "ps" else r"\n").match(text, i + 1)
+            if eol and not (dialect == "ps" and double):
+                out.append(" " if dialect == "ps" else "")
+                word = before and dialect == "bash"
+                i = eol.end()
+                continue
         if c == esc and not single and i + 1 < len(text):
             if text[i + 1] == "$":
                 out.append(PH)
@@ -348,14 +375,45 @@ def _protect_dollar(text, dialect):
     return "".join(out)
 
 
+LITERAL = {ord(c): chr(0xE000 + k) for k, c in enumerate(PUNCT)}      # quoted or escaped `;`, `(`, newline...
+RESTORE = {ord(v): chr(k) for k, v in LITERAL.items()}
+
+
+def _mark_literals(text, dialect):
+    """Quoted or escaped punctuation is part of a word, not an operator: `find . \\( ... \\) -exec x {} \\;`.
+    In PowerShell the braces of a script block become words of their own."""
+    esc = {"bash": "\\", "ps": "`"}.get(dialect)
+    out, quote, i = [], "", 0
+    while i < len(text):
+        c = text[i]
+        if c == esc and quote != "'" and i + 1 < len(text):
+            out.append(c + text[i + 1].translate(LITERAL))
+            i += 2
+            continue
+        if quote:
+            quote = "" if c == quote else quote
+            c = c.translate(LITERAL)
+        elif c in "\"'":
+            quote = c
+        elif dialect == "ps" and c in "$@" and text[i + 1:i + 2] == "{":       # ${name} and @{...} are values
+            end = text.find("}", i) if c == "$" else i + 1
+            end = len(text) - 1 if end < 0 else end
+            c, i = text[i:end + 1], end
+        elif dialect == "ps" and c in "{}":
+            c = " %s " % c
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _tokens(text, dialect):
-    text = _protect_dollar(text, dialect)
+    text = _clean(text, dialect)
     # $(...) and `...` become markers BEFORE splitting: "(" is a separator and `rm -rf $(cat x)` would
     # otherwise yield the target "$"
     text = RX_SUBST.sub(lambda m: "__BLAST_PWD__" if re.fullmatch(r"\$\(\s*pwd\s*\)", m.group(0))
                         else "__BLAST_MKTEMP__" if re.fullmatch(r"\$\(\s*mktemp(?:\s+-d)?\s*\)", m.group(0))
                         else "__BLAST_SUBST__", text)
-    lex = shlex.shlex(text, posix=True, punctuation_chars=PUNCT)
+    lex = shlex.shlex(_mark_literals(text, dialect), posix=True, punctuation_chars=PUNCT)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
@@ -394,13 +452,39 @@ def _segments(toks):
             segs.append((seg, t))
             seg = []
         else:
-            seg.append(t)
+            seg.append(t.translate(RESTORE))
     segs.append((seg, ""))
     return segs
 
 
+def _join_arrays(segs):
+    """bash `dirs=(a b)`: the parentheses are not a subshell. The assignment becomes one word."""
+    out, i = [], 0
+    while i < len(segs):
+        seg, sep = segs[i]
+        i += 1
+        if seg and re.fullmatch(r"[A-Za-z_]\w*\+?=", seg[-1]) and sep.startswith("("):
+            items = []
+            while i < len(segs):
+                more, sep = segs[i]
+                items += more
+                i += 1
+                if ")" in sep:
+                    break
+            sep = sep.partition(")")[2]
+            if not sep and i < len(segs) and not segs[i][0]:       # `dirs=(a b) && rm ...`
+                sep = segs[i][1]
+                i += 1
+            seg = seg[:-1] + [seg[-1].replace("+=", "=") + ARRAY + (ARRAY if "+=" in seg[-1] else "")
+                              + ARRAY_ITEM.join(items)]
+            sep = sep or ";"
+        out.append((seg, sep))
+    return out
+
+
 # ───────────────────────────── expansion ─────────────────────────────
-RX_V_BASH = re.compile(r"\$\{([A-Za-z_]\w*)(?:(:?[-=?+])([^}]*))?\}|\$([A-Za-z_]\w*|[@*#?$!0-9])|\$\(\s*pwd\s*\)|\$\(|`")
+RX_V_BASH = re.compile(r"\$\{|\$([A-Za-z_]\w*|[@*#?$!0-9])|\$\(\s*pwd\s*\)|\$\(|`")
+RX_PARAM = re.compile(r"([A-Za-z_]\w*)(\[[^\]]*\])?(?:(:?[-=?+])(.*)|(.*))", re.S)      # inside ${...}
 RX_V_PS = re.compile(r"\$\{env:(\w+)\}|\$env:(\w+)|\$\{(\w+)\}|\$(\w+)|\$\(", re.I)
 RX_V_CMD = re.compile(r"%([^%\s]+)%")
 
@@ -414,6 +498,49 @@ def _value(name, ctx, ps=False):
 
 def _empty_var(name):
     raise Deny("empty", "variable %s is EMPTY or UNDEFINED in this shell" % name)
+
+
+def _brace_end(w, i):
+    """Index after the `}` that closes a `${` whose body starts at i; `${A:-${B}}` nests."""
+    depth = 1
+    while i < len(w):
+        if w.startswith("${", i):
+            depth, i = depth + 1, i + 2
+            continue
+        if w[i] == "}":
+            depth -= 1
+            if not depth:
+                return i + 1
+        i += 1
+    raise Deny("unresolved", "parameter expansion %s" % w[:60])
+
+
+def _modify(v, how, ctx):
+    """bash ${v%pat} ${v%%pat} ${v#pat} ${v##pat} ${v:offset:length} ${v/a/b} ${v^^} ${v,,}."""
+    m = re.fullmatch(r"(%%?|##?)(.*)", how, re.S)
+    if m:
+        pats = _expand(m.group(2), ctx)
+        if len(pats) == 1:
+            op, cuts = m.group(1), list(range(len(v) + 1))
+            if op in ("%", "##"):
+                cuts.reverse()                   # shortest suffix, longest prefix
+            for k in cuts:
+                if fnmatch.fnmatchcase(v[k:] if op[0] == "%" else v[:k], pats[0]):
+                    return v[:k] if op[0] == "%" else v[k:]
+            return v
+    m = re.fullmatch(r":\s*(-?\d+)\s*(?::\s*(-?\d+)\s*)?", how)
+    if m:
+        start = int(m.group(1))
+        if start < 0 and -start > len(v):
+            return ""
+        v = v[start:]
+        return v if m.group(2) is None else v[:int(m.group(2))]
+    m = re.fullmatch(r"(//?)([^/#%*?\[\\$][^/*?\[\\$]*)(?:/([^$]*))?", how, re.S)
+    if m:
+        return v.replace(m.group(2), m.group(3) or "", -1 if m.group(1) == "//" else 1)
+    if how in ("^^", ",,"):
+        return v.upper() if how == "^^" else v.lower()
+    raise Deny("unresolved", "parameter expansion ${...%s}" % how[:40])
 
 
 def _expand(w: str, ctx: Ctx):
@@ -477,8 +604,16 @@ def _expand(w: str, ctx: Ctx):
         elif g in ("$(", "`"):
             raise Deny("unresolved", "command substitution %s...)" % g)
         else:
-            name = m.group(1) or m.group(4)
-            op, default = m.group(2), m.group(3)
+            name, op, default, how = m.group(1), None, None, ""
+            if g == "${":
+                end = _brace_end(w, m.end())
+                body, rest = w[m.end():end - 1], w[end:]
+                p = RX_PARAM.fullmatch(body)
+                if not p:                        # ${!x}, ${#x}, ${1}, ${@}
+                    raise Deny("unresolved", "parameter expansion ${%s}" % body[:40])
+                name, op, default, how = p.group(1), p.group(3), p.group(4), p.group(5) or ""
+                if p.group(2) and how.startswith(":"):
+                    how = ""                     # a slice of an array: judge every item
             if not re.match(r"[A-Za-z_]", name):
                 raise Deny("unresolved", "positional/special parameter $%s" % name)
             v = _value(name, ctx)
@@ -490,6 +625,10 @@ def _expand(w: str, ctx: Ctx):
                 vals = _expand(default or "", ctx)
             elif empty:
                 vals = _empty_var("$" + name)
+            elif how:
+                vals = [_modify(x or "", how, ctx) for x in vals]
+                if not any(vals):
+                    _empty_var("${%s%s}" % (name, how))
     out = []
     for v in vals:
         for r in _expand(rest, ctx):
@@ -549,7 +688,49 @@ def _through_link(raw, a, ctx):
 
 
 # ───────────────────────────── commands ─────────────────────────────
+def _ps_value(words, ctx):
+    """Values of the right-hand side of `$x = ...`: a literal, `a + b`, Join-Path, Resolve-Path. Never just its
+    first word: `$t = Join-Path $HOME x` is not a folder called Join-Path."""
+    if words[0].lower() in ("join-path", "resolve-path", "get-item") and len(words) > 1:
+        parts, child, last = [], [], ""
+        for w in words[1:]:
+            if w.startswith("-"):
+                last = w.lower()
+                continue
+            (child if last.startswith("-c") else parts).append(w)
+            last = ""
+        words, glue = parts + child, "/"
+    elif len(words) > 2 and len(words) % 2 and all(w == "+" for w in words[1::2]):
+        words, glue = words[::2], ""
+    elif all(a.endswith(",") or b.startswith(",") for a, b in zip(words, words[1:])):
+        words, glue = ["".join(words)], ""
+    else:
+        raise Deny("unresolved", "value that comes from a command")
+    vals = None
+    for w in words:
+        vals = [x if vals is None else v + glue + x for v in (vals or [""]) for x in _expand(w, ctx)]
+    return vals or _empty_var("path")
+
+
+def _assign_ps(name, words, ctx):
+    try:
+        vals = _ps_value(words, ctx)
+        ctx.vars[name.lower()] = vals[0] if len(vals) == 1 else vals
+    except Deny:
+        ctx.vars[name.lower()] = UNRESOLVED
+
+
 def _assign(name, value, ctx, ps=False):
+    if value.startswith(ARRAY):
+        items = value.lstrip(ARRAY)
+        old = _value(name, ctx) if value.startswith(ARRAY * 2) else None
+        try:
+            vals = [] if old is None else list(old) if isinstance(old, list) else [old]
+            ctx.vars[name] = UNRESOLVED if old is UNRESOLVED else \
+                vals + _expand_all([x for x in items.split(ARRAY_ITEM) if x], ctx)
+        except Deny:
+            ctx.vars[name] = UNRESOLVED
+        return
     try:
         vals = _expand(value, ctx)
         ctx.vars[name.lower() if ps else name] = vals[0] if len(vals) == 1 else vals
@@ -597,7 +778,7 @@ def _target(path, ctx, excerpt, filt=None, recursive=True):
                 raise Deny("zone", "%s -> %s" % (a, why))
         ctx.targets.extend((x, None, excerpt) for x in found)
         return
-    container = filt is not None and (filt.get("preds") or filt.get("conservative") or filt.get("mindepth"))
+    container = filt is not None and (filt.get("preds") or filt.get("mindepth"))
     ok, why = _zone(a + "/x" if container else a, ctx)
     if not ok:
         raise Deny("zone", "%s -> %s" % (a, why))
@@ -677,12 +858,15 @@ def _cmd_remove_item(args, ctx, excerpt, previous):
         return
     ctx.destructive = True
     ctx.recursive = ctx.recursive or rec
+    if ctx.items and any(re.fullmatch(r"\$_(?:\.fullname)?", x, re.I) for x in targets):
+        _remove_items(ctx, excerpt)
+        targets = [x for x in targets if not re.fullmatch(r"\$_(?:\.fullname)?", x, re.I)]
     for x in _expand_all(targets, ctx):
         _target(x, ctx, excerpt, recursive=rec)
 
 
 def _cmd_cmd_rd_del(cw, args, ctx, excerpt):
-    flags = [a.lower().lstrip("/") for a in args if a.startswith("/")]
+    flags = [x for a in args if a.startswith("/") for x in a.lower().split("/") if x]      # `/s /q` or `/s/q`
     targets = [a for a in args if not a.startswith("/")]
     if "s" not in flags:
         return
@@ -698,6 +882,70 @@ def _cmd_cmd_rd_del(cw, args, ctx, excerpt):
             _target(x, ctx, excerpt)
 
 
+def _find_expr(expr, f):
+    """(tree, number of tests) of a find expression: ! -not, implicit and, -o and parentheses. A test that cannot
+    be checked here (-size, -exec grep) is "unknown": it may match, also when negated."""
+    pos, tests = [0], [0]
+
+    def peek():
+        return expr[pos[0]] if pos[0] < len(expr) else None
+
+    def take():
+        pos[0] += 1
+        return expr[pos[0] - 1] if pos[0] <= len(expr) else ""
+
+    def any_of():
+        nodes = [all_of()]
+        while peek() in ("-o", "-or", ","):
+            take()
+            nodes.append(all_of())
+        return ("or", nodes)
+
+    def all_of():
+        nodes = []
+        while peek() not in (None, ")", "-o", "-or", ","):
+            nodes.append(one())
+        return ("and", nodes)
+
+    def one():
+        e = take()
+        if e in ("!", "-not"):
+            return ("not", one()) if peek() is not None else ("and", [])
+        if e == "(":
+            node = any_of()
+            take()
+            return node
+        if e in ("-name", "-iname", "-path", "-ipath", "-wholename", "-type", "-mtime", "-mmin"):
+            tests[0] += 1
+            return ("test", e.lstrip("-").replace("wholename", "path"), take())
+        if e in ("-maxdepth", "-mindepth"):
+            v = take()
+            if v.isdigit():
+                f[e[1:]] = int(v)
+            return ("and", [])
+        if e in ("-exec", "-execdir", "-ok"):
+            cmd = []
+            while peek() not in (None, ";", "+"):
+                cmd.append(take())
+            take()
+            if cmd and os.path.basename(cmd[0]).lower() in ("rm", "rmdir", "shred"):
+                f["rf"] = f["rf"] or any(c.startswith("-") and "r" in c.lower() for c in cmd[1:])
+                return ("and", [])
+        elif e in ("-a", "-and", "-delete", "-print", "-print0", "-depth", "-xdev", "-mount"):
+            return ("and", [])
+        else:
+            while peek() is not None and peek()[:1] not in "-(),!":
+                take()                           # the argument of a test we do not know
+        tests[0] += 1
+        return ("unknown",)
+
+    nodes = [any_of()]
+    while peek() is not None:                    # a stray `)`
+        take()
+        nodes.append(any_of())
+    return ("or", nodes), tests[0]
+
+
 def _cmd_find(args, ctx, excerpt):
     if "-delete" not in args:
         j = [i for i, a in enumerate(args) if a in ("-exec", "-execdir", "-ok")]
@@ -710,39 +958,8 @@ def _cmd_find(args, ctx, excerpt):
     while i < len(args) and not args[i].startswith("-") and args[i] not in ("(", "!", "\\("):
         start.append(args[i])
         i += 1
-    # filter: AND-ed predicates (with ! / -not); -o and parentheses = conservative (everything matches)
-    f = {"preds": [], "maxdepth": None, "mindepth": 0, "rf": False, "conservative": False}
-    expr, k, neg = args[i:], 0, False
-    while k < len(expr):
-        e = expr[k]
-        nxt = expr[k + 1] if k + 1 < len(expr) else ""
-        if e in ("!", "-not"):
-            neg = True
-            k += 1
-            continue
-        if e in ("-name", "-iname", "-path", "-ipath", "-wholename", "-type", "-mtime", "-mmin"):
-            f["preds"].append((neg, e.lstrip("-").replace("wholename", "path"), nxt))
-            k += 2
-        elif e in ("-maxdepth", "-mindepth"):
-            try:
-                f[e[1:]] = int(nxt)
-            except ValueError:
-                f["conservative"] = True
-            k += 2
-        elif e in ("-delete", "-print", "-print0", "-depth", "-xdev", "-mount"):
-            k += 1
-        elif e in ("-exec", "-execdir", "-ok"):
-            cmd = expr[k + 1:k + 4]
-            if cmd and os.path.basename(cmd[0]).lower() == "rm" and any(
-                    c.startswith("-") and "r" in c.lower() for c in cmd[1:]):
-                f["rf"] = True
-            while k < len(expr) and expr[k] not in (";", "\\;", "+"):
-                k += 1
-            k += 1
-        else:
-            f["conservative"] = True
-            k += 1
-        neg = False
+    f = {"maxdepth": None, "mindepth": 0, "rf": False}
+    f["expr"], f["preds"] = _find_expr(args[i:], f)
     for x in _expand_all(start or ["."], ctx):
         _target(x, ctx, excerpt, filt=f)
 
@@ -828,9 +1045,18 @@ def _analyze_text(text, ctx: Ctx, depth=0):
     previous, prev_sep = None, ""
     scopes, pending = [], {}
     segs = _segments(toks)
+    if ctx.dialect == "bash":
+        segs = _join_arrays(segs)
+    pipeline = []
     for k, (seg, sep) in enumerate(segs):
         before = dict(ctx.vars)
-        _segment(seg, ctx, text, previous if prev_sep == "|" else None, depth)
+        if ctx.dialect == "ps":
+            pipeline.append(seg)
+            _segment_ps(seg, ctx, text, previous if prev_sep == "|" else None, depth, pipeline)
+            if re.search(r";|&&|\|\||\n", sep) and not re.search(r"(?<!\|)\|\n*$", sep if seg else prev_sep):
+                pipeline = []
+        else:
+            _segment(seg, ctx, text, previous if prev_sep == "|" else None, depth)
         if ctx.dialect == "bash":
             changed = [v for v in ctx.vars if v not in before or ctx.vars[v] != before[v]]
             assigns = bool(seg) and all(RX_ASSIGN.match(t) or t in ("export", "local", "declare") for t in seg)
@@ -851,6 +1077,61 @@ def _analyze_text(text, ctx: Ctx, depth=0):
                 elif c == ")" and scopes:
                     ctx.vars, ctx.cwd = scopes.pop()
         previous, prev_sep = seg, sep
+
+
+def _segment_ps(seg, ctx, raw_text, previous, depth, pipeline):
+    """A script block holds commands of its own: `try { Remove-Item ... }`, `... | ForEach-Object { ... }`."""
+    parts = [[]]
+    for t in seg:
+        if t in ("{", "}"):
+            parts.append([])
+        else:
+            parts[-1].append(t)
+    for k, part in enumerate(parts):
+        if k + 1 < len(parts) and part and part[0].lower() in ("foreach-object", "%", "foreach"):
+            _pipeline_items(pipeline[:-1], ctx)
+        if part:
+            _segment(part, ctx, raw_text, previous if k == 0 else None, depth)
+
+
+def _pipeline_items(stages, ctx):
+    """What `$_` stands for: the files of a Get-ChildItem, or a literal list ('bin','obj')."""
+    ctx.items = None
+    ctx.vars.pop("_", None)
+    stages = [x for x in stages if x and x != ["@"]]
+    if not stages:
+        return
+    source, narrowed = stages[0], len(stages) > 1
+    if "," in source[0]:
+        ctx.vars["_"] = [x for x in "".join(source).split(",") if x]
+    elif source[0].lower() in ("get-childitem", "gci", "ls", "dir"):
+        targets = _ps_params(source[1:])[2]
+        tree, low = [], [a.lower() for a in source]
+        rec = any(len(a) > 1 and "-recurse".startswith(a) for a in low)
+        for k, a in enumerate(low[:-1]):
+            if a in ("-filter", "-include"):
+                words = [source[k + 1]]
+                for w in source[k + 2:]:         # -Include bin, obj
+                    if not words[-1].endswith(","):
+                        break
+                    words.append(w)
+                targets = [x for x in targets if x not in words[1:]]
+                tree.append(("or", [("test", "iname", x) for x in "".join(words).split(",") if x]))
+        for a, kind in (("-directory", "d"), ("-file", "f")):
+            if a in low:
+                tree.append(("test", "type", kind))
+        filt = {"expr": ("and", tree), "preds": len(tree) + narrowed, "rf": True, "maxdepth": None if rec else 1}
+        ctx.items = (targets or ["."], filt, not narrowed)
+
+
+def _remove_items(ctx, excerpt):
+    targets, filt, measurable = ctx.items
+    for x in _expand_all(targets, ctx):
+        known = len(ctx.targets)
+        _target(x, ctx, excerpt, filt=None if any(c in x for c in "*?[") else filt)
+        if not measurable:                       # Where-Object { ... } picks the files
+            del ctx.targets[known:]
+            ctx.notes.append("Remove-Item on files picked by a script block: the blast radius was NOT measured")
 
 
 def _segment(seg, ctx, raw_text, previous, depth):
@@ -937,11 +1218,11 @@ def _segment(seg, ctx, raw_text, previous, depth):
             if name.lower().startswith("env:"):
                 ctx.env = dict(ctx.env)
                 try:
-                    ctx.env[name[4:]] = _expand(seg[2], ctx)[0]
+                    ctx.env[name[4:]] = _ps_value(seg[2:], ctx)[0]
                 except Deny:
                     ctx.env[name[4:]] = ""
             else:
-                _assign(name, seg[2], ctx, ps=True)
+                _assign_ps(name, seg[2:], ctx)
             return
         if seg[0].lower().startswith("$env:") and "=" in seg[0]:
             k, v = seg[0][5:].split("=", 1)
@@ -1162,6 +1443,22 @@ def _matches(preds, name, path, is_dir, mtime):
     return True
 
 
+def _may_match(node, *entry):
+    """(can be true, can be false) for one file or folder."""
+    kind = node[0]
+    if kind == "unknown":
+        return True, True
+    if kind == "test":
+        r = _matches([(False, node[1], node[2])], *entry)
+        return r, not r
+    if kind == "not":
+        return _may_match(node[1], *entry)[::-1]
+    got = [_may_match(x, *entry) for x in node[1]]
+    if kind == "and":
+        return all(t for t, _ in got), any(n for _, n in got)
+    return any(t for t, _ in got), all(n for _, n in got)
+
+
 def _count_filtered(a, f, c):
     """find / del /s: the start folder is a container; match entry by entry down to the depth limit."""
     md, mi = f.get("maxdepth"), f.get("mindepth") or 0
@@ -1178,8 +1475,8 @@ def _count_filtered(a, f, c):
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
-            hit = depth >= mi and (f.get("conservative") or _matches(f["preds"], e.name, _norm(e.path), is_dir,
-                                                                      st.st_mtime))
+            entry = (e.name, _norm(e.path), is_dir, st.st_mtime)
+            hit = depth >= mi and (_may_match(f["expr"], *entry)[0] if f.get("expr") else _matches(f["preds"], *entry))
             if hit and is_dir and f.get("rf"):
                 c.tree(e.path)                       # -exec rm -rf {}: the whole subtree goes
                 continue

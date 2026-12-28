@@ -125,6 +125,66 @@ class BlastRadiusTest(unittest.TestCase):
         finally:
             os.rmdir(link) if WIN else os.unlink(link)
 
+    # ── 0.4.0: how the command line is read ──
+    def test_line_reading_shapes_are_denied(self):
+        o = n(self.sb.other)
+        w = o.replace("/", "\\")
+        for kind, cmd, tool in (
+                ("zone", 'rm -rf \\\n  "$HOME"', "Bash"),
+                ("empty", 'rm -rf "${EMPTY_X%/}/"', "Bash"),
+                ("empty", 'rm -rf "${EMPTY_X:0:3}/"', "Bash"),
+                ("zone", "find ~ \\( -name '*.log' -o -name '*.tmp' \\) -delete", "Bash"),
+                ("zone", "find ~ -exec grep -q x {} \\; -delete", "Bash"),
+                ("empty", '# don\'t keep the old build\nrm -rf "$EMPTY_X/"', "Bash"),
+                ("zone", 'cmd /c "rd /s/q %s"' % w, "Bash"),
+                ("zone", "try { Remove-Item -Recurse -Force %s } catch {}" % w, "PowerShell"),
+                ("zone", "Get-ChildItem %s | ForEach-Object { Remove-Item $_.FullName -Recurse -Force }" % w,
+                 "PowerShell"),
+                ("zone", "$t = Join-Path $HOME 'Documents'; Remove-Item -Recurse -Force $t", "PowerShell")):
+            with self.subTest(cmd):
+                self.assertDenied(kind, cmd, tool)
+
+    def test_line_reading_keeps_ordinary_cleanup(self):
+        """The same shapes on targets that may go. All but `$env:TEMP + ...` passed before 0.4.0 too."""
+        src = self.sb.proj / "src"
+        for k in range(250):
+            (src / ("m%03d.py" % k)).touch()
+        try:
+            for cmd in ("rm -rf \\\n  build \\\n  dist",
+                        'OUT=build/; rm -rf "${OUT%/}/cache"',
+                        'F=pkg.tar.gz; rm -rf "${F%%.*}" "${F:0:3}" "${F/.tar.gz/}"',
+                        'rm -rf "${OUT:-${ALT:-build}}"',
+                        'dirs=(build dist); rm -rf "${dirs[@]}"',
+                        'dirs=(\n  build\n  dist\n) && rm -rf "${dirs[@]}"',
+                        "find . \\( -name '*.pyc' -o -name '*.pyo' \\) -delete",
+                        "find . -type f \\( -name '*.log' -o -name '*.tmp' \\) -exec rm -f {} \\;",
+                        "find src -name '*.bak' -exec grep -q x {} \\; -delete",
+                        "# don't keep the old build\nrm -rf build",
+                        "rm -rf build  # it's only the output",
+                        "rm -rf build#1 'a;b' a\\ \\(copy\\)",
+                        'cmd /c "rd /s/q build"',
+                        "echo 'rm -rf ~; done'",
+                        'git commit -m "docs (rm -rf /; find ~ -delete)"'):
+                with self.subTest(cmd):
+                    self.assertAllowed(cmd)
+            for cmd in ("try { Remove-Item -Recurse -Force .\\build -ErrorAction Stop } catch { Write-Host $_ }",
+                        "if (Test-Path build) { Remove-Item -Recurse -Force build }",
+                        "Get-ChildItem .\\build | ForEach-Object { Remove-Item $_.FullName -Recurse -Force }",
+                        "Get-ChildItem . -Recurse -Directory -Filter bin | ForEach-Object "
+                        "{ Remove-Item $_.FullName -Recurse -Force }",
+                        "gci . -Include bin, obj -Recurse | % { Remove-Item $_.FullName -Recurse -Force }",
+                        "gci . -Recurse | Where-Object { $_.Name -eq 'obj' } | % { Remove-Item $_.FullName -Recurse }",
+                        "'bin', 'obj' | ForEach-Object { Remove-Item -Recurse -Force \"src/$_\" }",
+                        "$t = Join-Path $PWD 'build'; Remove-Item -Recurse -Force $t",
+                        "$t = $env:TEMP + '\\small'; Remove-Item -Recurse -Force $t",
+                        "Remove-Item -Recurse -Force `\n  build",
+                        "<# don't #> Remove-Item -Recurse -Force build  # it's the output"):
+                with self.subTest(cmd):
+                    self.assertAllowed(cmd, "PowerShell")
+        finally:
+            for k in range(250):
+                (src / ("m%03d.py" % k)).unlink()
+
     # ── forbidden zones ──
     def test_roots_home_desktop_project_git(self):
         sb = self.sb
