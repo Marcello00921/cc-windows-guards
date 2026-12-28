@@ -11,9 +11,9 @@ Two Claude Code `PreToolUse` guards for Bash and PowerShell, built for Windows f
   Kill the PID of what you started, not every process with the same name. It also denies PIDs that were
   looked up by name (`ps aux | grep node | ... | xargs kill`, `taskkill /FI "IMAGENAME eq node.exe"`), and lets
   through commands that only mention a kill (`grep -rn pkill`, a commit message). Guide:
-  [Claude Code killed all node processes?](https://marcello00921.github.io/claude-code-killed-all-node-processes/)
+  [Claude Code killed all node processes?](https://marcellozamproni.com/claude-code-killed-all-node-processes/)
 
-Guide: [How to stop Claude Code from running rm -rf outside your project](https://marcello00921.github.io/stop-claude-code-rm-rf/)
+Guide: [How to stop Claude Code from running rm -rf outside your project](https://marcellozamproni.com/stop-claude-code-rm-rf/)
 (deny rules, a `PreToolUse` hook like these, the Bash sandbox, and undo).
 
 ## Commands from the PowerShell tool
