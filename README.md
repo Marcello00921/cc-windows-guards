@@ -16,6 +16,10 @@ Two Claude Code `PreToolUse` guards for Bash and PowerShell, built for Windows f
 Guide: [How to stop Claude Code from running rm -rf outside your project](https://marcellozamproni.com/stop-claude-code-rm-rf/)
 (deny rules, a `PreToolUse` hook like these, the Bash sandbox, and undo).
 
+**Update to 0.4.1 if you use an older version on Windows.** Up to 0.4.0, a character such as `Á` or a curly quote in the
+command could make the guard exit without an answer, and the delete ran. See the [changelog](CHANGELOG.md) and
+[how to update](#update).
+
 ## Commands from the PowerShell tool
 
 Agents on Windows often reach bash, WSL or .NET from the PowerShell tool. The guards follow them:
@@ -25,6 +29,8 @@ Agents on Windows often reach bash, WSL or .NET from the PowerShell tool. The gu
 | `bash -lc "rm -rf /c/other"`, `& "C:\Program Files\Git\bin\bash.exe" -lc '...'`, `sh -ec`, `bash --login -c` | judged as the inner bash command |
 | `wsl rm -rf /mnt/c/...`, `wsl -d Ubuntu -- rm -rf ...` | judged as bash; `/mnt/c/` is read as `C:/` |
 | `Remove-Item -Recurse` / `ri -r` / `gci ... \| ri -Recurse` outside the project tree | deny |
+| the same with a long dash, curly quotes or non-breaking spaces, as pasted from a document | read as PowerShell reads them |
+| `powershell "..."`, `-Command`, `-EncodedCommand` and their short forms (`-c`, `-e`, `/c`) | judged as the inner command |
 | `[System.IO.Directory]::Delete("C:\other", $true)` | judged like `Remove-Item -Recurse`; a computed path is denied |
 | `Stop-Process -Name x`, `spps -n x`, `-ProcessName`, `kill -Name x`, `kill -n x` | deny |
 | `Get-Process -Name x \| Stop-Process`, `Get-Process \| ? Name -eq x \| Stop-Process`, `(Get-Process x).Kill()` | deny |
@@ -97,6 +103,9 @@ denied command never starts and the agent reads the reason instead.
 If the guard hits an internal error before it recognizes a destructive command, it lets the
 command through. If the error comes after that, it denies.
 
+It reads the command line, not the files the command runs: a delete inside `clean.sh`, or in `powershell -File clean.ps1`,
+is not seen.
+
 ## Install
 
 As a plugin, for every project (needs `python` on your PATH). Inside Claude Code:
@@ -143,6 +152,17 @@ in the command:
 ```
 
 Each module also works alone as a hook (`python blast_radius.py`, `python kill_by_name.py`).
+
+### Update
+
+The plugin: run these two in a terminal, then restart Claude Code.
+
+```sh
+claude plugin marketplace update cc-windows-guards
+claude plugin update cc-windows-guards@cc-windows-guards
+```
+
+The copy in one project: run the `curl` loop above again.
 
 ### Check that it is on
 
@@ -194,12 +214,13 @@ From a clone of this repository:
 python -m unittest -v
 ```
 
-The tests use a fake home, project and temp tree, so nothing real is touched. They cover the
-deny and allow tables, the settings, about 30 everyday commands that must stay silent, the real
-hook path (JSON on stdin, rc 0), and two negative controls that remove the empty-variable check
-and the zone check and confirm the cases flip. CI runs the suite on Windows and Ubuntu (Python
-3.10 and 3.13) on every push; macOS runs too but does not block. On Linux and macOS the allowed
-temp folder is `TEMP`/`TMP`/`TMPDIR` when one is set, and `/tmp` only when none is. The 8.3 test is skipped on volumes where short-name generation is off.
+The tests use a fake home, project and temp tree, so nothing real is touched. They cover the deny and allow
+tables, the settings, about 30 everyday commands that must stay silent, the real hook path (JSON on stdin, rc
+0, with non-English names in the encodings Windows uses), and two negative controls that remove the
+empty-variable check and the zone check and confirm the cases flip. CI runs the suite on Windows and Ubuntu
+(Python 3.10 and 3.13) and on macOS (3.13) on every push. On Linux and macOS the allowed temp folder is
+`TEMP`/`TMP`/`TMPDIR` when one is set, and `/tmp` only when none is. The 8.3 test is skipped on volumes where
+short-name generation is off.
 
 ## License
 

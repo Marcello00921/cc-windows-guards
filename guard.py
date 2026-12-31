@@ -30,12 +30,12 @@ def decide(event):
 
 def main() -> int:
     try:
-        event = json.loads(sys.stdin.read() or "{}")
+        event = kill_by_name.read_event()
         r = decide(event)
     except Exception:
         return 0
     if r:
-        print(json.dumps(r, ensure_ascii=False))
+        print(json.dumps(r))
     return 0
 
 

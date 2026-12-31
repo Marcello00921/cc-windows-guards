@@ -3,6 +3,8 @@
 
 Every check runs against a fake home / project / temp tree, never the real ones.
 """
+import base64
+import inspect
 import json
 import os
 import pathlib
@@ -69,6 +71,54 @@ class BlastRadiusTest(unittest.TestCase):
         r = self.ev(cmd, tool, cwd, **extra_env)
         self.assertTrue(r is None or not r["deny"], "should allow: %s -> %s" % (cmd, r and r["text"][:300]))
         return r
+
+    # ── 0.4.1: characters PowerShell reads as quotes, dashes and spaces; every way to start PowerShell ──
+    def test_powershell_unicode_punctuation(self):
+        out = n(self.sb.other)
+        for c in ["Remove-Item \u2013Recurse \u2013Force %s", "Remove-Item %s \u2014r", "ri \u2015Recurse %s",
+                  "Remove-Item\u00a0-Recurse\u00a0%s", "Remove-Item\u3000-Recurse\u2009%s", "Remove-Item\x0b-Recurse\x0c%s",
+                  "Remove-Item -Recurse \u201c%s\u201d", "Remove-Item -Recurse \u2018%s\u2019",
+                  "Write-Host \u201cit's\u201d; Remove-Item \u2013Recurse %s", "# don\u2019t\nRemove-Item \u2013Recurse %s",
+                  "[IO.Directory]::Delete(\u201c%s\u201d, $true)", "gci %s \u2013Recurse | Remove-Item \u2013Recurse"]:
+            self.assertDenied("zone", c % out, "PowerShell")
+        self.assertDenied("empty", "Remove-Item \u2013Recurse \u201c$env:NOPE_X\\\u201d", "PowerShell")
+        for c in ["Remove-Item \u2013Recurse \u201c.\\src \u2013 old\u201d", "Remove-Item -Recurse '.\\a\u201db'",
+                  'Remove-Item -Recurse ".\\a\u2019b"', "Remove-Item -Recurse .\\a\u2013b",
+                  "Write-Output \u201cRemove-Item -Recurse %s\u201d" % out]:
+            self.assertAllowed(c, "PowerShell")
+        self.assertEqual(br.plain_powershell("x \u2013a .\\a\u2013b \u201c\u2013\u00a0'\u201d `\u201c"),
+                         "x -a .\\a\u2013b \"\u2013\u00a0'\" `\u201c")
+
+    def test_every_way_to_start_powershell(self):
+        out = "Remove-Item -Recurse %s" % n(self.sb.other)
+        b64 = base64.b64encode(out.encode("utf-16-le")).decode()
+        for tool in ("Bash", "PowerShell"):
+            for c in ['powershell "%s"' % out, "powershell -NoProfile %s" % out, 'powershell -com "%s"' % out,
+                      'powershell -nop -ep bypass -w hidden "%s"' % out, 'powershell /c "%s"' % out,
+                      'powershell \u2013Command "%s"' % out, "powershell -e " + b64, "pwsh -ec " + b64,
+                      "powershell -encod " + b64, "powershell \u2013enc " + b64]:
+                self.assertDenied("zone", c, tool)
+            for c in ["powershell ./rm.ps1 -Recurse", "powershell -File rm.ps1", "pwsh rm.ps1", "powershell -enc",
+                      "powershell -", 'powershell "Remove-Item -Recurse ./src"', "grep -e rm x"]:
+                self.assertAllowed(c, tool)
+            for c in ['powershell -of Text -Command "%s"', 'powershell -if Text -c "%s"', 'pwsh $OPTS -Command "%s"',
+                      'pwsh -cwa "%s"', 'pwsh -Unknown x -Command "%s"', '%s -e x']:
+                self.assertDenied("zone", c % (out if "%s -e" not in c else "powershell " + out), tool)
+        self.assertDenied("zone", "powershell -NoProfile \\\n  -EncodedCommand \\\n  " + b64)
+        self.assertDenied("zone", "powershell -NoProfile `\n  -e " + b64, "PowerShell")
+
+    def test_powershell_comments_and_here_strings(self):
+        out = n(self.sb.other)
+        for c in ["<# note #> Remove-Item \u2013Recurse %s", "<# it's #>\nRemove-Item \u2013Recurse %s",
+                  "$x = @'\nit's\n'@\nRemove-Item -Recurse %s", "$x = @\"\nsay \"hi\n\"@\nRemove-Item \u2013Recurse %s",
+                  "$x = @'\n'@; Remove-Item -Recurse %s", "powershell -Command @'\nRemove-Item -Recurse '%s'\n'@"]:
+            self.assertDenied("zone", c % out, "PowerShell")
+        for c in ["#\nRemove-Item \u2013Recurse %s", "Write-Output @\"\n```\n\"@; Remove-Item -Recurse %s; echo \"x\"",
+                  "powershell -Command @\"\nRemove-Item -Recurse \"%s\"\n\"@"]:
+            self.assertDenied("zone", c % out, "PowerShell")
+        self.assertDenied("zone", "powershell -Command @\"\nRemove-Item -Recurse \"$HOME\"\n\"@", "PowerShell")
+        self.assertDenied("unresolved", "powershell -Command @\"\nRemove-Item -Recurse \"$NOPE_X\"\n\"@", "PowerShell")
+        self.assertAllowed("$x = @'\nRemove-Item -Recurse %s\nit's\n'@\nWrite-Output $x" % out, "PowerShell")
 
     # ── the #97660 shape: empty or undefined variable ──
     def test_empty_variable_is_denied(self):
@@ -435,6 +485,24 @@ class KillByNameTest(unittest.TestCase):
                      ("PowerShell", 'Write-Host "x\\"; Stop-Process -Name node; "done"')]:
             self.assertTrue(kbn.match({"tool_name": t, "tool_input": {"command": c}}), c)
 
+    def test_powershell_long_dash_and_unicode_space(self):
+        for c in ["Stop-Process \u2013Name node", "kill \u2014n node", "Stop-Process\u00a0-Name\u00a0node",
+                  "Get-Process \u2013Name node | Stop-Process", "Write-Host \u201ca | b\u201d; Stop-Process -Name node",
+                  "<# x #> Stop-Process \u2013Name node", "$x = @'\nit's\n'@\nStop-Process \u2013Name node",
+                  "powershell -c 'Stop-Process \u2013Name node'", "#\nStop-Process \u2013Name node",
+                  "Write-Output @\"\n```\n\"@; Stop-Process -Name node; echo \"x\"",
+                  "powershell -c @\"\nStop-Process -Name \"node\"\n\"@"]:
+            self.assertTrue(kbn.match({"tool_name": "PowerShell", "tool_input": {"command": c}}), ascii(c))
+        self.assertTrue(kbn.match(self.ev("powershell -Command 'Stop-Process \u2013Name node'")))
+        for c in ["Stop-Process \u2013Id 12", "Get-Process \u2013Id 12 | Stop-Process",
+                  "Write-Output \u201cnever run Stop-Process -Name node\u201d"]:
+            self.assertFalse(kbn.match({"tool_name": "PowerShell", "tool_input": {"command": c}}), ascii(c))
+
+    def test_both_modules_read_powershell_the_same_way(self):
+        # each module also works alone, so the two functions are copies
+        for name in ("plain_powershell", "read_event"):
+            self.assertEqual(inspect.getsource(getattr(kbn, name)), inspect.getsource(getattr(br, name)))
+
     def test_negative_control_pipeline_rule(self):
         # without the Get-Process ... | Stop-Process rule, the filtered pipeline must slip through
         e = {"tool_name": "PowerShell", "tool_input": {"command": "Get-Process -Name node | Stop-Process -Force"}}
@@ -445,6 +513,49 @@ class KillByNameTest(unittest.TestCase):
 
 class RealHookTest(unittest.TestCase):
     """The real path: JSON on stdin, JSON on stdout, rc 0."""
+
+    def hook_bytes(self, script, stdin, encoding, **extra_env):
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+        env.update(extra_env, PYTHONIOENCODING=encoding)  # the same reading on any system
+        return subprocess.run([sys.executable, str(ROOT / script)], input=stdin, capture_output=True, timeout=60,
+                              env=env).stdout
+
+    def test_non_ascii_events_are_judged(self):
+        # Claude Code sends UTF-8. Python on Windows reads stdin as cp1252 with "surrogateescape" by default, so some
+        # bytes (in A-acute, a closing curly quote, many Chinese characters) become lone surrogates. 0.4.0 quoted
+        # them in its reply, could not write it as UTF-8 and exited in silence: the delete ran.
+        windows, strict, japan = "cp1252:surrogateescape", "cp1252", "cp932:surrogateescape"
+        delete = ("guard.py", "blast_radius.py")
+        for scripts, encodings, cwd, command in (
+                (delete, (windows, strict, japan), "C:/x", 'rm -rf "C:/Users/\u00c1ngel"'),
+                (delete, (windows,), "C:/x", 'echo "\u201cok\u201d"; rm -rf "$EMPTY_X/"'),
+                (delete[:1], (windows,), "C:/Users/\u00c1ngel/app", "rm -rf ../other"),  # only the reply has it
+                (("kill_by_name.py",), (strict,), "C:/x/\u00c1", "killall node")):
+            event = {"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}}
+            for script in scripts:
+                for encoding in encodings:
+                    out = self.hook_bytes(script, json.dumps(event, ensure_ascii=False).encode("utf-8"), encoding)
+                    self.assertIn(b'"deny"', out, "%s %s %s" % (script, encoding, ascii(event)))
+
+    def test_bom_and_broken_bytes_are_judged(self):
+        event = b'{"tool_name": "Bash", "cwd": "C:/x", "tool_input": {"command": "rm -rf \\"$EMPTY_X/\\" # %s"}}'
+        for stdin in (b"\xef\xbb\xbf" + event % b"a", event % b"\xff\xc3"):
+            self.assertIn(b'"deny"', self.hook_bytes("guard.py", stdin, "cp1252:surrogateescape"), stdin[:20])
+
+    def test_non_ascii_folder_is_counted(self):
+        # read as cp1252, "d\u00e9cor" became a name that does not exist: 0 files, so the cap never applied
+        sb = Sandbox()
+        try:
+            folder = sb.proj / "d\u00e9cor"
+            folder.mkdir()
+            for k in range(3):
+                (folder / str(k)).touch()
+            event = {"tool_name": "Bash", "cwd": n(sb.proj), "tool_input": {"command": "rm -rf d\u00e9cor"}}
+            out = self.hook_bytes("guard.py", json.dumps(event, ensure_ascii=False).encode("utf-8"),
+                                  "cp1252:surrogateescape", BLAST_RADIUS_MAX_FILES="2", **sb.env)
+            self.assertIn(b"would delete 3 files", out)
+        finally:
+            sb.close()
 
     def run_hook(self, script, stdin, env=None):
         return subprocess.run([sys.executable, str(ROOT / script)], input=stdin, capture_output=True, text=True,

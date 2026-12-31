@@ -89,6 +89,51 @@ _PS_SEGMENT = re.compile(r"""("(?:`.|[^"`])*"|'[^']*'|`.|(?<![^\s;&|])\#[^\n]*)|
 _LITERAL_HEREDOC = re.compile(r"\$\(cat <<-?\s*'(\w+)'\r?\n.*?\n\s*\1\s*\)", re.S)
 
 
+# @'...'@ and @"..."@: opened at the end of a line, closed at the start of another
+HERE_STRING = re.compile("|".join(r"@%s[ \t]*\r?\n(?:(.*?)\r?\n)??%s@" % (q, q) for q in (
+    "['\u2018-\u201b]", "[\"\u201c-\u201e]")), re.S)
+HIDE_QUOTES = {ord("'"): "\ue110", ord('"'): "\ue111"}       # put back after the text is split
+
+
+def plain_powershell(text):
+    """The text with the characters PowerShell reads alike written in ASCII: a curly quote is a quote, a long dash
+    starts a parameter, any Unicode space separates words. Quoted text, comments and names stay as they are."""
+    out, quote, i = [], "", 0
+    while i < len(text):
+        c = text[i]
+        if c == "`" and quote != "'":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        start = not out or out[-1][-1] in " \t\r\n;|&(){},"
+        here = None if quote else HERE_STRING.match(text, i)
+        if here:                                 # becomes an ordinary string: the quotes inside it do not count
+            q = "'" if here.group()[1] in "'\u2018\u2019\u201a\u201b" else '"'
+            body = here.group(1) or here.group(2) or ""
+            out.append(q + body.translate(HIDE_QUOTES) + ("\n" if body.endswith("`") else "") + q)
+            i = here.end()
+            continue
+        kind = '"' if c in '"\u201c\u201d\u201e' else "'" if c in "'\u2018\u2019\u201a\u201b" else ""
+        if quote:
+            if kind == quote:
+                c, quote = kind, ""
+        elif kind:
+            c = quote = kind
+        elif text.startswith("<#", i) or start and c == "#":
+            end = text.find("\n" if c == "#" else "#>", i + 1)
+            end = len(text) if end < 0 else end if c == "#" else end + 2
+            out.append(text[i:end])
+            i = end
+            continue
+        elif start and c in "\u2013\u2014\u2015":
+            c = "-"
+        elif c.isspace() and c not in "\t\r\n":
+            c = " "
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _executable_part(cmd: str, ps: bool = False) -> str:
     """The command without the segments that only mention text."""
     cmd = _LITERAL_HEREDOC.sub("TEXT", cmd)
@@ -118,7 +163,10 @@ def match(event: dict) -> str:
     """Name of the kill-by-name pattern found in the command, or ''."""
     cmd = str(((event or {}).get("tool_input") or {}).get("command") or "")
     ps = str((event or {}).get("tool_name") or "").lower().startswith("power")
-    cmd = _executable_part(cmd, ps)
+    if re.search(r"\b(?:powershell|pwsh)\b", cmd, re.I):    # the inner command may be quoted: read it all alike
+        cmd = re.sub(r"[^\S\r\n]", " ", re.sub("[\u2013-\u2015]", "-", cmd))
+    cmd = _executable_part(plain_powershell(cmd) if ps else cmd, ps)
+    cmd = cmd.translate({ord(v): chr(k) for k, v in HIDE_QUOTES.items()})
     for name, rx in PATTERNS + (PS_ONLY if ps else ()):
         if rx.search(cmd):
             return name
@@ -140,14 +188,20 @@ def decide(event: dict):
                                    "permissionDecisionReason": text}}
 
 
+def read_event():
+    """The hook event. Claude Code sends UTF-8, whatever encoding Python picks for stdin on this machine. A byte
+    that is not UTF-8 becomes a replacement character: the command is still judged."""
+    return json.loads(sys.stdin.buffer.read().decode("utf-8-sig", "replace") or "{}")
+
+
 def main() -> int:
     try:
-        event = json.loads(sys.stdin.read() or "{}")
+        event = read_event()
     except Exception:
         return 0
     r = decide(event)
     if r:
-        print(json.dumps(r, ensure_ascii=False))
+        print(json.dumps(r))
     return 0
 
 

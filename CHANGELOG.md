@@ -2,6 +2,34 @@
 
 Before 0.4.0: see the commit history.
 
+## 0.4.1
+
+Fixed. **On Windows, 0.4.0 and every version before it let some deletes run because of one character in the command.**
+`rm -rf "C:/Users/Ángel"` was one of them. If you use the blast radius guard on Windows, please update.
+
+What went wrong: Claude Code sends the hook UTF-8, and Python on Windows reads it as cp1252 unless told otherwise. Some
+characters do not survive that: `Á`, `Í`, a few Russian letters, some Chinese characters and emoji, and the closing curly
+quote. The guard decided to deny, quoted the command in its answer, could not write the answer, and exited without a
+word. For Claude Code, silence means "go ahead". It was enough to have the character in the path or in the first 160
+characters of the command, even in an `echo` before the delete.
+
+Other accented letters, such as `é`, were denied outside the project as they should be. Inside the project they were read
+as a folder that does not exist, so the file cap did not apply: a folder `décor` with 250 files went through a cap of 200.
+
+How it was found: on 31 December we fed the hook folder names such as José, Ángel and Íris. We had only tested plain
+English names until then. We do not know of anyone who lost files to this. Linux and macOS with a UTF-8 locale were not
+affected.
+
+The same check, and a review of the fix, turned up three more gaps, on every system. All are closed:
+
+- PowerShell reads a long dash as `-`, a curly quote as a quote and a non-breaking space as a space. The guards did not, so
+  `Remove-Item –Recurse C:\other`, pasted from a document, was allowed. So was `Stop-Process –Name node`.
+- A delete inside `powershell "..."`, `powershell -e <base64>`, `powershell -com "..."` or `powershell /c "..."` was not
+  read. Only `-Command`, `-c`, `-EncodedCommand` and `-enc` were.
+- An apostrophe inside a PowerShell here-string (`@'` ... `'@`) hid the commands after it.
+
+Still not covered: the guard does not open the files a command runs, such as `clean.sh` or `powershell -File clean.ps1`.
+
 ## 0.4.0
 
 Fixed. Earlier versions let some recursive deletes through because the guard did not read the command line the way

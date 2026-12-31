@@ -65,12 +65,17 @@ TIME_BUDGET_S = 2.5          # the hook timeout is 10 s and a cold Python start 
 COUNT_CEILING = 20000
 CONFIRM = re.compile(r"\bBLAST_OK=1\b")
 PREFILTER = re.compile(r"\brm\b|remove-item|\bri\b|\brd\b|\brmdir\b|\bdel\b|\berase\b|-delete\b|-exec(?:dir)?\b"
-                       r"|\bclean\b|rmtree|-encodedcommand\b|\s-enc?\s|::delete\b", re.I)
+                       r"|\bclean\b|rmtree|-encodedcommand\b|\s-enc?\s"
+                       r"|(?:powershell|pwsh)\b[\s\S]{0,2000}?\s[-/\u2013-\u2015]e(?:c|n[a-z]*)?\s|::delete\b", re.I)
 # .NET from PowerShell: `[System.IO.Directory]::Delete(path, $true)` is a recursive delete with no cmdlet name
 RX_NET_DELETE = re.compile(r"\[\s*(?:System\.)?IO\.Directory\s*\]::Delete\s*\(\s*(.*?)\s*,\s*\$true\s*\)", re.I)
 # `bash -c`, but also the bundled short options agents type from PowerShell: `-lc`, `-ec`, `-xc`
 RX_SHELL_C = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 SHELLS = ("bash", "sh", "zsh", "dash", "ksh")
+# switches of powershell.exe that take a value
+PS_EXE_VALUE = ("ep", "wd", "of", "if", "v", "w", "o", "executionpolicy", "version", "windowstyle", "outputformat",
+                "inputformat", "psconsolefile", "configurationname", "configurationfile", "custompipename",
+                "settingsfile", "workingdirectory")
 # commands that run the rest of the line; the value is the options that take an argument
 WRAPPERS = {"sudo": ("-u", "-g", "-h", "-p", "-C", "-r", "-t", "-U", "--user", "--group"), "doas": ("-u",),
             "command": (), "builtin": (), "exec": ("-a",), "nohup": (), "setsid": (), "stdbuf": (),
@@ -306,6 +311,51 @@ def _hard_zone(a, ctx):
 
 
 # ───────────────────────────── text -> segments ─────────────────────────────
+# @'...'@ and @"..."@: opened at the end of a line, closed at the start of another
+HERE_STRING = re.compile("|".join(r"@%s[ \t]*\r?\n(?:(.*?)\r?\n)??%s@" % (q, q) for q in (
+    "['\u2018-\u201b]", "[\"\u201c-\u201e]")), re.S)
+HIDE_QUOTES = {ord("'"): "\ue110", ord('"'): "\ue111"}       # put back after the text is split
+
+
+def plain_powershell(text):
+    """The text with the characters PowerShell reads alike written in ASCII: a curly quote is a quote, a long dash
+    starts a parameter, any Unicode space separates words. Quoted text, comments and names stay as they are."""
+    out, quote, i = [], "", 0
+    while i < len(text):
+        c = text[i]
+        if c == "`" and quote != "'":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        start = not out or out[-1][-1] in " \t\r\n;|&(){},"
+        here = None if quote else HERE_STRING.match(text, i)
+        if here:                                 # becomes an ordinary string: the quotes inside it do not count
+            q = "'" if here.group()[1] in "'\u2018\u2019\u201a\u201b" else '"'
+            body = here.group(1) or here.group(2) or ""
+            out.append(q + body.translate(HIDE_QUOTES) + ("\n" if body.endswith("`") else "") + q)
+            i = here.end()
+            continue
+        kind = '"' if c in '"\u201c\u201d\u201e' else "'" if c in "'\u2018\u2019\u201a\u201b" else ""
+        if quote:
+            if kind == quote:
+                c, quote = kind, ""
+        elif kind:
+            c = quote = kind
+        elif text.startswith("<#", i) or start and c == "#":
+            end = text.find("\n" if c == "#" else "#>", i + 1)
+            end = len(text) if end < 0 else end if c == "#" else end + 2
+            out.append(text[i:end])
+            i = end
+            continue
+        elif start and c in "\u2013\u2014\u2015":
+            c = "-"
+        elif c.isspace() and c not in "\t\r\n":
+            c = " "
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _strip_heredoc(text):
     lines, out, i = text.split("\n"), [], 0
     while i < len(lines):
@@ -376,7 +426,7 @@ def _clean(text, dialect):
 
 
 LITERAL = {ord(c): chr(0xE000 + k) for k, c in enumerate(PUNCT)}      # quoted or escaped `;`, `(`, newline...
-RESTORE = {ord(v): chr(k) for k, v in LITERAL.items()}
+RESTORE = {ord(v): chr(k) for k, v in list(LITERAL.items()) + list(HIDE_QUOTES.items())}
 
 
 def _mark_literals(text, dialect):
@@ -1033,6 +1083,7 @@ def _analyze_text(text, ctx: Ctx, depth=0):
     if depth > 4:
         raise Deny("unresolved", "too many nested shells")
     if ctx.dialect == "ps":
+        text = plain_powershell(text)
         for m in RX_NET_DELETE.finditer(text):
             ctx.destructive = True
             arg = m.group(1)
@@ -1262,18 +1313,7 @@ def _segment(seg, ctx, raw_text, previous, depth):
             _sub(" ".join(args[j:]), "bash", ctx, depth)
         return
     if cw in ("powershell", "pwsh"):
-        al = [a.lower() for a in args]
-        for k, a in enumerate(al):
-            if a in ("-encodedcommand", "-enc", "-e", "-ec") and k + 1 < len(args):
-                try:
-                    body = base64.b64decode(args[k + 1]).decode("utf-16-le")
-                except Exception:
-                    ctx.destructive = PREFILTER.search(args[k + 1] or "") is not None
-                    return
-                return _sub(body, "ps", ctx, depth)
-            if a in ("-command", "-c"):
-                return _sub(" ".join(args[k + 1:]), "ps", ctx, depth)
-        return
+        return _cmd_powershell(cw, args, ctx, depth)
     if cw == "cmd":
         al = [a.lower() for a in args]
         for k, a in enumerate(al):
@@ -1299,6 +1339,44 @@ def _segment(seg, ctx, raw_text, previous, depth):
         return _cmd_git(args, ctx, excerpt)
     if cw in ("python", "python3", "py", "pythonw"):
         return _cmd_python(seg, ctx, excerpt, raw_text)
+
+
+def _cmd_powershell(cw, args, ctx, depth):
+    """What powershell.exe or pwsh is told to run. Any prefix of a switch is accepted: `-e`, `-enc`, `-com`, `/c`."""
+    def inner(k, name):
+        if name == "ec" or name and "encodedcommand".startswith(name):
+            try:
+                body = base64.b64decode(args[k + 1]).decode("utf-16-le")
+            except Exception:
+                if PREFILTER.search(" ".join(args[k + 1:k + 2])):
+                    ctx.destructive = True
+                return True
+            _sub(body, "ps", ctx, depth)
+        elif name == "cwa" or len(name) > 7 and "commandwithargs".startswith(name):
+            _sub(" ".join(args[k + 1:k + 2]), "ps", ctx, depth)
+        elif name and "command".startswith(name):
+            _sub(" ".join(args[k + 1:]), "ps", ctx, depth)
+        else:
+            return False
+        return True
+
+    k = 0
+    while k < len(args):
+        m = re.match(r"(?:[-\u2013-\u2015]|/(?=[a-z]+$))(\w*)", args[k].lower())
+        if m:
+            name = m.group(1)
+            if inner(k, name) or name and "file".startswith(name):
+                return
+            k += 2 if name in PS_EXE_VALUE or len(name) > 1 and any(p.startswith(name) for p in PS_EXE_VALUE) else 1
+        elif args[k][:1] in "$@":                    # `pwsh $opts -Command ...`
+            k += 1
+        else:
+            break
+    for j in range(k, len(args)):                    # a switch not known here may have taken the value as its own
+        if args[j].lower() in ("-command", "-c", "-encodedcommand", "-enc") and inner(j, args[j].lower()[1:]):
+            break
+    if cw == "powershell" and k < len(args):         # `powershell "..."` is -Command; `pwsh x` is a file
+        _sub(" ".join(args[k:]), "ps", ctx, depth)
 
 
 def _cmd_ssh(args, ctx, raw_text, depth):
@@ -1630,6 +1708,12 @@ def scan(cmds):
     return 0
 
 
+def read_event():
+    """The hook event. Claude Code sends UTF-8, whatever encoding Python picks for stdin on this machine. A byte
+    that is not UTF-8 becomes a replacement character: the command is still judged."""
+    return json.loads(sys.stdin.buffer.read().decode("utf-8-sig", "replace") or "{}")
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if "--scan" in argv:
@@ -1640,9 +1724,9 @@ def main(argv=None):
         days = next((int(a.split("=")[1]) for a in argv if a.startswith("--days=")), 7)
         return scan(_from_transcripts(days))
     try:
-        res = decide(json.loads(sys.stdin.read() or "{}"))
+        res = decide(read_event())
         if res:
-            print(json.dumps(res, ensure_ascii=False))
+            print(json.dumps(res))
     except Exception:
         pass
     return 0
