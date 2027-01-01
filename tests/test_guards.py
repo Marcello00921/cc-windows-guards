@@ -5,6 +5,7 @@ Every check runs against a fake home / project / temp tree, never the real ones.
 """
 import base64
 import inspect
+import itertools
 import json
 import os
 import pathlib
@@ -12,6 +13,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -319,6 +322,65 @@ class BlastRadiusTest(unittest.TestCase):
         self.assertDenied("size", "find %s -maxdepth 1 -name big -exec rm -rf {} +" % t)
         self.assertAllowed("BLAST_OK=1 rm -rf %s/big" % t)
         self.assertAllowed("rm -rf %s/big" % t, BLAST_RADIUS_MAX_FILES="1000")
+
+    # ── 0.4.2: running out of time denies; Claude Code lets the command run when a hook times out ──
+    def many_folders(self):
+        top = self.sb.tmp / "hollow"
+        for k in range(120):
+            (top / ("d%03d" % k)).mkdir(parents=True, exist_ok=True)
+        return n(top)
+
+    def test_slow_wildcard_is_denied(self):
+        t, release, real = self.many_folders(), threading.Event(), br.glob.glob
+
+        def slow(pattern, **options):
+            release.wait(20)
+            return real(pattern, **options)
+        try:
+            for cmd in ("rm -rf %s/**/*.zzz; rm -rf ~" % t, "rm -rf %s/**/*.zzz" % t,
+                        "BLAST_OK=1 rm -rf %s/**/*.zzz" % t):
+                with mock.patch.object(br.glob, "glob", slow), mock.patch.object(br, "TIME_BUDGET_S", 0.2):
+                    start = time.time()
+                    self.assertDenied("time", cmd)
+                    self.assertLess(time.time() - start, 5)
+            # a loop over a slow wildcard: the variable has no known value, so the delete is denied
+            with mock.patch.object(br.glob, "glob", slow), mock.patch.object(br, "TIME_BUDGET_S", 0.2):
+                self.assertDenied("unresolved", "for d in %s/*; do rm -rf \"$d\"; done" % t)
+        finally:
+            release.set()
+
+    def test_slow_count_is_denied_even_when_nothing_matches(self):
+        t = self.many_folders()
+        commands = ("find %s -name '*.zz9' -delete" % t, "rm -rf %s" % t,
+                    "find %s \\( -name '*.zz9' -o -name '*.zz8' \\) -delete" % t)
+        for cmd in commands:
+            self.assertAllowed(cmd)
+        for cmd in commands:
+            ticks = itertools.count()
+            with mock.patch.object(br, "_now", lambda: next(ticks) * 0.1):
+                self.assertDenied("time", cmd)
+            self.assertLess(next(ticks) * 0.1, 7, cmd)
+            ticks = itertools.count()
+            with mock.patch.object(br, "_now", lambda: next(ticks) * 0.1):
+                self.assertAllowed("BLAST_OK=1 " + cmd)
+
+    def test_every_step_shares_one_deadline(self):
+        ctx = br.Ctx(n(self.sb.proj), self.sb.env, "bash")
+        with mock.patch.object(br, "_now", lambda: 100.0):
+            self.assertEqual(br._deadline(ctx), 100.0 + br.TIME_BUDGET_S)
+        with mock.patch.object(br, "_now", lambda: 1000.0):
+            self.assertEqual(br._deadline(ctx), 100.0 + br.TIME_BUDGET_S + br.TIME_SLACK_S)
+
+    def test_cap_above_the_count_ceiling(self):
+        with mock.patch.object(br, "COUNT_CEILING", 10):
+            self.assertAllowed("rm -rf %s/big" % n(self.sb.tmp), BLAST_RADIUS_MAX_FILES="1000")
+
+    def test_negative_control_clock_only_when_a_file_matches(self):
+        # 0.4.1 looked at the clock only in _Count.file
+        ticks = itertools.count()
+        with mock.patch.object(br, "_now", lambda: next(ticks) * 0.1), \
+                mock.patch.object(br._Count, "step", lambda self: None):
+            self.assertAllowed("find %s -name '*.zz9' -delete" % self.many_folders())
 
     # ── allowed ──
     def test_allowed_zone(self):

@@ -20,6 +20,9 @@ Guide: [How to stop Claude Code from running rm -rf outside your project](https:
 command could make the guard exit without an answer, and the delete ran. See the [changelog](CHANGELOG.md) and
 [how to update](#update).
 
+**Update to 0.4.2 on any system.** Up to 0.4.1, a wildcard or `find` over a very large folder could outlast the 10 s hook
+timeout, and Claude Code runs the command when a hook times out. Now the guard denies what it cannot read in time.
+
 ## Commands from the PowerShell tool
 
 Agents on Windows often reach bash, WSL or .NET from the PowerShell tool. The guards follow them:
@@ -96,6 +99,7 @@ denied command never starts and the agent reads the reason instead.
 | recursive delete outside the project tree, the temp folder, `.claude/worktrees/<x>/…` and `BLAST_RADIUS_ALLOW` | deny |
 | `rm -rf *` over a forbidden folder | deny |
 | allowed zone, more than 200 files or 500 MB | deny with the first 10 files; `BLAST_OK=1` on the command allows it |
+| a target that cannot be read or counted in about 4 s | deny; if only the count did not fit, `BLAST_OK=1` allows it |
 | allowed zone, under the cap | allow (adds the file count as context) |
 | `rm -f` / `Remove-Item` of loose files, even with a glob | allow, unless the variable is empty or the folder is root/home/Desktop/`.git` |
 | `__pycache__`, `node_modules`, `.pytest_cache`, `dist/`, `build/` next to a manifest, inside any repo | allowed zone |

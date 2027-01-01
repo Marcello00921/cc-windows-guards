@@ -2,6 +2,23 @@
 
 Before 0.4.0: see the commit history.
 
+## 0.4.2
+
+Fixed. **Up to 0.4.1, a delete could run because the guard was still reading the disk.** In a project with a very large
+folder, `rm -rf big/**/*.zzz; rm -rf ~` was one of them. Every system was affected. Please update.
+
+What went wrong: the guard had a time budget, but it only looked at the clock when a file matched. A wildcard or a `find`
+that matches nothing opened every folder and never looked. Past 10 seconds Claude Code stops waiting for the hook and runs
+the command. Measured on a large folder: no answer after 30 s before, a denial in about 5 s now.
+
+What changes for you:
+
+- The clock is checked in every folder, and one budget of 4 s (it was 2.5 s) covers the whole command.
+- Running out of time now denies. Before, a count that stopped early let the command through with a note. If only the
+  count did not fit, `BLAST_OK=1` in front of the command allows it. A wildcard that could not be read stays denied:
+  write the exact folder.
+- With `BLAST_RADIUS_MAX_FILES` above 20000, the count now goes up to your cap instead of stopping at 20000.
+
 ## 0.4.1
 
 Fixed. **On Windows, 0.4.0 and every version before it let some deletes run because of one character in the command.**

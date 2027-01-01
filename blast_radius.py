@@ -24,6 +24,8 @@ How it decides:
   3. inside the allowed zone it counts files and bytes; above the cap (200 files or 500 MB by default)
      it denies, shows the first 10 files and asks for `BLAST_OK=1` on the command. BLAST_OK never
      unlocks a forbidden zone.
+  4. looks at the disk for a few seconds at most. Claude Code lets the command run when a hook times out, so
+     a target that could not be read in time is DENIED, never left to the hook timeout.
   Zone and cap apply only to RECURSIVE deletion. `rm`/`rm -f`/`Remove-Item` of loose files, even with a
   glob, pass unless a variable is empty or the folder is a drive root, home, Desktop or `.git`
   (`rm -f $EMPTY/*`, `rm -f ~/*`).
@@ -52,6 +54,7 @@ import os
 import re
 import shlex
 import sys
+import threading
 import time
 
 for _f in (sys.stdout, sys.stderr):
@@ -61,7 +64,8 @@ for _f in (sys.stdout, sys.stderr):
         pass
 
 WINDOWS = os.name == "nt"
-TIME_BUDGET_S = 2.5          # the hook timeout is 10 s and a cold Python start can take ~3 s on Windows
+TIME_BUDGET_S = 4.0          # the hook timeout is 10 s and a cold Python start can take ~3 s on Windows
+TIME_SLACK_S = 1.5           # what all the later steps together may add to the budget
 COUNT_CEILING = 20000
 CONFIRM = re.compile(r"\bBLAST_OK=1\b")
 PREFILTER = re.compile(r"\brm\b|remove-item|\bri\b|\brd\b|\brmdir\b|\bdel\b|\berase\b|-delete\b|-exec(?:dir)?\b"
@@ -101,6 +105,9 @@ class Deny(Exception):
         self.kind, self.text = kind, text
 
 
+_now = time.time                 # the tests replace it with a clock that runs
+
+
 class Ctx:
     def __init__(self, cwd, env, dialect):
         self.cwd = _norm(cwd) if cwd else None
@@ -112,6 +119,7 @@ class Ctx:
         self.destructive = False
         self.recursive = False
         self.notes = []
+        self.deadline = None      # set at the first look at the disk, shared by every step
         self.items = None         # what `$_` is inside ForEach-Object: (targets, filter|None, measurable)
 
 
@@ -788,6 +796,35 @@ def _assign(name, value, ctx, ps=False):
         ctx.vars[name.lower() if ps else name] = UNRESOLVED
 
 
+def _deadline(ctx):
+    """One deadline for the whole command. A later step gets up to 1 s even when an earlier one spent the budget, and
+    all of them together never pass TIME_SLACK_S."""
+    if ctx.deadline is None:
+        ctx.deadline = _now() + TIME_BUDGET_S
+    return max(ctx.deadline, min(_now() + 1.0, ctx.deadline + TIME_SLACK_S))
+
+
+def _glob(pattern, ctx, **options):
+    """glob.glob that gives up at the deadline: `big/**/*.zzz` opens every folder and may match nothing. It runs in a
+    daemon thread because glob has no way to stop between two matches."""
+    got, error = [], []
+
+    def work():
+        try:
+            got.append(glob.glob(pattern, **options))
+        except Exception as e:
+            error.append(e)
+    left = _deadline(ctx) - _now()
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(max(0.0, left))
+    if error:
+        raise error[0]
+    if not got:
+        raise Deny("time", "what `%s` reaches could not be read in %.1f s" % (pattern, TIME_BUDGET_S))
+    return got[0]
+
+
 def _target(path, ctx, excerpt, filt=None, recursive=True):
     a = _abs(path, ctx)
     if not recursive:
@@ -817,8 +854,11 @@ def _target(path, ctx, excerpt, filt=None, recursive=True):
             ok, why = _zone(base, ctx)
             if not ok:
                 raise Deny("zone", "%s -> wildcard over %s" % (a, why))
-        found = [_norm(x) for x in glob.glob(a, recursive=True)]
+        found = [_norm(x) for x in _glob(a, ctx, recursive=True)]
+        end = _deadline(ctx)
         for x in found:
+            if _now() > end:
+                raise Deny("time", "the %d targets of `%s` could not be checked in %.1f s" % (len(found), a, TIME_BUDGET_S))
             ok, why = _zone(x, ctx)
             if not ok:
                 raise Deny("zone", "%s -> %s" % (x, why))
@@ -1241,7 +1281,7 @@ def _segment(seg, ctx, raw_text, previous, depth):
             for w in seg[3:]:
                 for v in _expand(w, ctx):
                     if any(c in v for c in "*?["):
-                        vals.extend([_norm(x) for x in glob.glob(_abs(v, ctx))] or [v])
+                        vals.extend([_norm(x) for x in _glob(_abs(v, ctx), ctx)] or [v])
                     else:
                         vals.append(v)
             ctx.vars[seg[1]] = vals or UNRESOLVED
@@ -1466,11 +1506,17 @@ class _Deadline(Exception):
 
 
 class _Count:
-    def __init__(self, deadline):
-        self.n, self.size, self.sample, self.deadline = 0, 0, [], deadline
+    def __init__(self, deadline, ceiling=COUNT_CEILING):
+        self.n, self.size, self.sample, self.deadline, self.ceiling = 0, 0, [], deadline, ceiling
+
+    def step(self):
+        """Look at the clock in every folder, not only when a file matches."""
+        if _now() > self.deadline:
+            raise _Deadline()
 
     def file(self, path, size):
-        if time.time() > self.deadline or self.n >= COUNT_CEILING:
+        self.step()
+        if self.n >= self.ceiling:
             raise _Deadline()
         self.n += 1
         self.size += size
@@ -1481,6 +1527,7 @@ class _Count:
         stack = [root]
         while stack:
             d = stack.pop()
+            self.step()
             try:
                 it = list(os.scandir(d))
             except OSError:
@@ -1543,11 +1590,13 @@ def _count_filtered(a, f, c):
     stack = [(a, 1)]
     while stack:
         d, depth = stack.pop()
+        c.step()
         try:
             it = list(os.scandir(d))
         except OSError:
             continue
         for e in it:
+            c.step()
             try:
                 is_dir = e.is_dir(follow_symlinks=False)
                 st = e.stat(follow_symlinks=False)
@@ -1564,8 +1613,8 @@ def _count_filtered(a, f, c):
                 stack.append((e.path, depth + 1))
 
 
-def _count(targets, deadline):
-    c = _Count(deadline)
+def _count(targets, deadline, ceiling=COUNT_CEILING):
+    c = _Count(deadline, ceiling)
     try:
         for a, filt, _ in targets:
             if not os.path.lexists(a):
@@ -1606,9 +1655,13 @@ def evaluate(cmd, tool="Bash", cwd=None, env=None):
     if not ctx.destructive:
         return None
     max_files, max_mb = _limit(env, "BLAST_RADIUS_MAX_FILES", 200), _limit(env, "BLAST_RADIUS_MAX_MB", 500)
-    n, size, sample, stopped = _count(ctx.targets, time.time() + TIME_BUDGET_S)
+    n, size, sample, stopped = _count(ctx.targets, _deadline(ctx), max(COUNT_CEILING, max_files + 1))
     mb = size / 1e6
     targets_txt = ", ".join(sorted({a for a, _, _ in ctx.targets}))[:300] or "(nothing exists yet)"
+    if stopped and n <= max_files and mb <= max_mb and not CONFIRM.search(cmd):
+        return {"deny": True, "kind": "time", "n": n, "mb": mb, "text": _deny_text(
+            "time", "what would go from %s could not be counted in %.1f s (%d files so far)"
+            % (targets_txt, TIME_BUDGET_S, n), cmd)}
     if stopped and n <= max_files and mb <= max_mb:
         ctx.notes.append("count stopped at %d files after %.1f s (large tree, narrow filter)" % (n, TIME_BUDGET_S))
     if (n > max_files or mb > max_mb) and not CONFIRM.search(cmd):
@@ -1637,6 +1690,10 @@ def _deny_text(kind, reason, cmd):
     if kind == "remote":
         return base + ("   Do it right: list the remote target first and ask the user; if the delete is intended, "
                        "put BLAST_OK=1 in front of the ssh command.")
+    if kind == "time":
+        return base + ("   Running out of time is not a green light. Do it right: point at a deeper folder. If only the count "
+                       "did not fit, BLAST_OK=1 in front of the command allows it; a wildcard that could not be read "
+                       "stays denied, so write the exact folder instead of `**`.")
     if kind == "zone":
         return base + ("   Recursive deletion is allowed only inside the project tree, the temp folder, inside "
                        ".claude/worktrees/<x>/ and BLAST_RADIUS_ALLOW. Drive root, home, Desktop, project or "
