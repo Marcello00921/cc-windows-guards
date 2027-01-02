@@ -78,6 +78,12 @@ _BY_ID = re.compile(r"(?:^|\s)-Id\b|\.Id\s*-(?:eq|in)\b|\bId\s+-(?:eq|in)\b", re
 # `grep -rn pkill .`, `git commit -m "block killall"`. Those segments are dropped before matching.
 _INERT = re.compile(r"^\s*(?:e?grep|rg|findstr|Select-String|sls|echo|printf|Write-Output|Write-Host|"
                     r"git\s+(?:commit|log|grep)|gh\s+(?:issue|pr))(?=\s|$)", re.I)
+# A literal program lookup also only reads text. Do not hide options that could run a program,
+# such as a command passed as man's pager.
+_LOOKUP = re.compile(r"^\s*(?:(?:which|man|type|Get-Command|Get-Help)\s+|command\s+-v\s+)"
+                     r"[\w.][\w.-]*\s*$", re.I)
+# grep at the end of a pipeline can only filter the preceding command's output.
+_TAIL_FILTER = re.compile(r"^\s*e?grep(?=\s|$)", re.I)
 # ...unless that text reaches something that runs it
 _RUNS = re.compile(r"^\s*(?:sudo\s+)?(?:\S*[/\\])?(?:bash|sh|zsh|cmd|powershell|pwsh|iex|Invoke-Expression|xargs|ssh)"
                    r"(?:\.exe)?(?=\s|$)", re.I)
@@ -151,10 +157,14 @@ def _executable_part(cmd: str, ps: bool = False) -> str:
         while seps[j] == "|" and j + 1 < len(parts):  # the whole pipeline
             j += 1
         runs = any(_RUNS.match(p) for p in parts[i:j + 1])
-        head = not runs  # only the inert head of a pipeline: in `ps aux | grep node` the grep picks PIDs
-        for p, s in zip(parts[i:j + 1], seps[i:j + 1]):
-            head = head and bool(_INERT.match(p)) and not re.search(r"\$\(|`|[<>]\(", p)
-            out.append((" " if head else p) + s)
+        head = not runs
+        for k in range(i, j + 1):
+            p, s = parts[k], seps[k]
+            literal = not re.search(r"\$\(|`|[<>]\(", p)
+            head = head and bool(_INERT.match(p)) and literal
+            # A last-stage grep or lookup cannot feed another command; keep all earlier ones.
+            tail = k == j and not runs and literal and bool(_TAIL_FILTER.match(p) or _LOOKUP.fullmatch(p))
+            out.append((" " if head or tail else p) + s)
         i = j + 1
     return "".join(out)
 

@@ -552,6 +552,29 @@ class KillByNameTest(unittest.TestCase):
                   'ssh box "pkill -f next"', "grep -q x log && pkill node", "echo done; killall node"]:
             self.assertTrue(kbn.match(self.ev(c)), c)
 
+    def test_text_filters_and_program_lookups_are_not_kills(self):
+        for c in ["history | grep killall", "ls | grep pkill", "which pkill", "man pkill",
+                  "command -v pkill", "type pkill"]:
+            self.assertIsNone(kbn.decide(self.ev(c)), c)
+        for c in ["Get-Command pkill", "Get-Help pkill"]:
+            e = {"tool_name": "PowerShell", "tool_input": {"command": c}}
+            self.assertIsNone(kbn.decide(e), c)
+
+    def test_text_filters_and_program_lookups_do_not_hide_kills(self):
+        for c in ["which pkill && pkill node", "man pkill; killall node",
+                  "history | grep pkill | sh", 'ls | grep "$(pkill node)"',
+                  "ps aux | grep node | awk '{print $2}' | xargs kill",
+                  "kill $(ps aux | grep node | awk '{print $2}')",
+                  'man -P "pkill node" ls', "ls | grep pkill | env sh",
+                  "which pkill | env sh", "man pkill | sh",
+                  "ls | grep pkill | killall node",
+                  'ls | grep -E "$(killall node)"']:
+            self.assertEqual(kbn.decide(self.ev(c))["hookSpecificOutput"]["permissionDecision"],
+                             "deny", c)
+        for c in ["Get-Command pkill; pkill node", 'Get-Help "$(pkill node)"']:
+            e = {"tool_name": "PowerShell", "tool_input": {"command": c}}
+            self.assertEqual(kbn.decide(e)["hookSpecificOutput"]["permissionDecision"], "deny", c)
+
     def test_quotes_in_comments_and_escapes_do_not_hide_a_kill(self):
         for t, c in [("Bash", "echo a # don't\npkill node\necho 'x'"), ("Bash", "echo it\\'s; killall node; echo \\'"),
                      ("PowerShell", 'Write-Host "x\\"; Stop-Process -Name node; "done"')]:
