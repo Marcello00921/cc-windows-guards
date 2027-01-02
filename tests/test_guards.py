@@ -145,6 +145,16 @@ class BlastRadiusTest(unittest.TestCase):
         self.assertAllowed('export HOME=%s && rm -rf "$HOME"' % t)
         self.assertAllowed('cd %s && S=%s; rm -rf "$S"' % (n(sb.tmp), t))
 
+    def test_pwd_follows_cd(self):
+        """The hook inherits PWD from the folder it starts in; in the command, every cd rewrites it."""
+        o, pwd = n(self.sb.other), {"PWD": n(self.sb.proj), "OLDPWD": n(self.sb.proj)}
+        for cmd in ('cd %s && rm -rf "$PWD/x"', 'cd %s && rm -rf "${PWD}/x"', 'cd %s; rm -rf "$PWD"', 'cd %s && rm -rf "$PWD"/*'):
+            self.assertDenied("zone", cmd % o, **pwd)
+        self.assertDenied("unresolved", 'cd %s; cd %s; rm -rf "$OLDPWD/x"' % (o, n(self.sb.proj)), **pwd)
+        self.assertDenied("unresolved", 'cd "$(cat where)" && rm -rf "$PWD/build"', **pwd)
+        self.assertAllowed('rm -rf "$PWD/build"', **pwd)
+        self.assertAllowed('cd %s && rm -rf "$PWD/build"' % n(self.sb.proj), **pwd)
+
     def test_detached_and_wrapped_deletes(self):
         o = n(self.sb.other)
         for cmd in ("setsid rm -rf %s &", 'setsid nohup bash -c "rm -rf %s" &', "timeout -k 5 60 bash -c 'rm -rf %s'",

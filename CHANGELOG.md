@@ -2,6 +2,14 @@
 
 Before 0.4.0: see the commit history.
 
+## 0.4.3
+
+Fixed. **Up to 0.4.2, `cd /other/folder && rm -rf "$PWD/x"` in Bash was allowed.** Every system was affected. Please update.
+
+What went wrong: the guard took `$PWD` from its own environment, which holds the folder where the command starts, not the
+one it is in after the `cd`. `$(pwd)` and plain relative paths were already judged in the right folder. `$PWD` now follows
+every `cd`, and `$OLDPWD` in a recursive delete is denied, because its value is not known.
+
 ## 0.4.2
 
 Fixed. **Up to 0.4.1, a delete could run because the guard was still reading the disk.** In a project with a very large

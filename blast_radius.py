@@ -551,6 +551,8 @@ def _value(name, ctx, ps=False):
     key = name.lower() if ps else name
     if key in ctx.vars:
         return ctx.vars[key]
+    if ctx.dialect == "bash" and name in ("PWD", "OLDPWD"):  # the shell rewrites both on every cd
+        return ctx.cwd if name == "PWD" and ctx.cwd else UNRESOLVED
     return _env(name, ctx.env)
 
 

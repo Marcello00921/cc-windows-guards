@@ -20,7 +20,7 @@ Guide: [How to stop Claude Code from running rm -rf outside your project](https:
 command could make the guard exit without an answer, and the delete ran. See the [changelog](CHANGELOG.md) and
 [how to update](#update).
 
-**Update to 0.4.2 on any system.** Up to 0.4.1, a wildcard or `find` over a very large folder could outlast the 10 s hook
+**Update to 0.4.3 on any system.** Up to 0.4.2, `cd /other/folder && rm -rf "$PWD/x"` in Bash was allowed. Up to 0.4.1, a wildcard or `find` over a very large folder could outlast the 10 s hook
 timeout, and Claude Code runs the command when a hook times out. Now the guard denies what it cannot read in time.
 
 ## Commands from the PowerShell tool
